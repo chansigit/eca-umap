@@ -98,6 +98,23 @@ struct Compact {
     }
 };
 constexpr Compact COMPACT{};
+
+// negatives_closed of 8 edges at once, by the same float operations lane by lane (so the same counts): computed
+// in the scan, so the packed r and k are never stored and read back (the read-back was a store-forwarding stall)
+inline __m256i negatives_v(__m256 r, __m256i k, __m256 nf, __m256 rcn) {
+    const __m256i one = _mm256_set1_epi32(1);
+    const __m256i km = _mm256_sub_epi32(k, one);
+    __m256i p = _mm256_cvttps_epi32(_mm256_ceil_ps(_mm256_div_ps(_mm256_cvtepi32_ps(km), r)));
+    const __m256i inc = _mm256_cmpgt_epi32(km, _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(p), r)));
+    const __m256i fq = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(p, one)), r));
+    const __m256i dec = _mm256_andnot_si256(inc, _mm256_andnot_si256(_mm256_cmpgt_epi32(km, fq), _mm256_cmpgt_epi32(p, one)));
+    p = _mm256_add_epi32(_mm256_sub_epi32(p, inc), dec);  // masks are -1: p + inc - dec
+    const __m256 rc = _mm256_mul_ps(r, rcn);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i tn = _mm256_max_epi32(zero, _mm256_sub_epi32(_mm256_cvttps_epi32(_mm256_mul_ps(nf, rc)), one));
+    const __m256i tp = _mm256_max_epi32(zero, _mm256_sub_epi32(_mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(p), rc)), one));
+    return _mm256_sub_epi32(tn, _mm256_and_si256(_mm256_cmpgt_epi32(k, one), tp));
+}
 #endif
 
 // Per-thread buffers, 64-byte aligned.
@@ -128,28 +145,34 @@ void epoch(const EpochArgs& A) {
     const int max_neg = A.max_degree * ((int)std::ceil(2.0f * rcn) + 2) + 16;
     const float* xy = A.xy;
     // a thread per 16,384 edges and at least 64 nodes (a coarse level of a few thousand nodes still has a lot of
-    // work per epoch), in chunks small enough to share the nodes out evenly
-    const int T = (int)std::min<i64>(A.threads, std::max<i64>(1, std::min<i64>(n / 64, A.ptr[n] / 16384)));
+    // work per epoch), in chunks small enough to share the nodes out evenly. A pinned team (api.cpp) takes a level
+    // from 2 x 4,096 edges on: its threads cannot be stacked, so small levels gain from it (experiments.md)
+    const i64 per = pinned_team > 1 ? 4096 : 16384;
+    const int T = (int)std::min<i64>(A.threads, std::max<i64>(1, std::min<i64>(n / 64, A.ptr[n] / per)));
     const int chunk = (int)std::min<i64>(256, std::max<i64>(16, n / (8 * (i64)T)));
 #if defined(__AVX2__)
     const i64 nnz = A.ptr[n];
-    const __m256 nfv = _mm256_set1_ps((float)nf), nf1v = _mm256_set1_ps((float)(nf - 1));
+    const __m256 nfv = _mm256_set1_ps((float)nf), nf1v = _mm256_set1_ps((float)(nf - 1)), rcnv = _mm256_set1_ps(rcn);
 #endif
 #pragma omp parallel num_threads(team(T)) if (T > 1)
     {
         Buffers B(A.max_degree, max_neg);
+#if !defined(__AVX2__)
         float* __restrict rb = (float*)__builtin_assume_aligned(B.rb, 64);
+        i32* __restrict kb = (i32*)__builtin_assume_aligned(B.kb, 64);
+#endif
         float* __restrict bx = (float*)__builtin_assume_aligned(B.bx, 64);
         float* __restrict by = (float*)__builtin_assume_aligned(B.by, 64);
         i32* __restrict jb = (i32*)__builtin_assume_aligned(B.jb, 64);
-        i32* __restrict kb = (i32*)__builtin_assume_aligned(B.kb, 64);
 #pragma omp for schedule(dynamic, chunk)
         for (i64 i = 0; i < n; ++i) {
             const float xi = xy[2 * i], yi = xy[2 * i + 1];
             // the edges firing this epoch, without branches
-            int na = 0;
+            int na = 0, Q = 0;
 #if defined(__AVX2__)
-            // 8 edges at a time: the firing ones packed by a shuffle (the same float operations as fire_count)
+            // 8 edges at a time: the firing ones packed by a shuffle (the same float operations as fire_count), and
+            // their negatives counted in registers
+            __m256i qa = _mm256_setzero_si256();
             for (i64 e = A.ptr[i], end = A.ptr[i + 1]; e < end; e += 8) {
                 const __m256i live = _mm256_cmpgt_epi32(_mm256_set1_epi32((int)(end - e)),
                                                         _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
@@ -167,9 +190,14 @@ void epoch(const EpochArgs& A) {
                 const int m = _mm256_movemask_ps(_mm256_castsi256_ps(fire));
                 const __m256i perm = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)COMPACT.v[m]));
                 _mm256_storeu_si256((__m256i*)(jb + na), _mm256_permutevar8x32_epi32(j, perm));
-                _mm256_storeu_ps(rb + na, _mm256_permutevar8x32_ps(r, perm));
-                _mm256_storeu_si256((__m256i*)(kb + na), _mm256_permutevar8x32_epi32(k, perm));
                 na += __builtin_popcount((unsigned)m);
+                qa = _mm256_add_epi32(qa, _mm256_and_si256(fire, negatives_v(r, k, nfv, rcnv)));
+            }
+            {
+                __m128i q4 = _mm_add_epi32(_mm256_castsi256_si128(qa), _mm256_extracti128_si256(qa, 1));
+                q4 = _mm_add_epi32(q4, _mm_shuffle_epi32(q4, 0x4e));
+                q4 = _mm_add_epi32(q4, _mm_shuffle_epi32(q4, 0xb1));
+                Q = _mm_cvtsi128_si32(q4);
             }
 #else
             for (i64 e = A.ptr[i]; e < A.ptr[i + 1]; ++e) {
@@ -180,8 +208,6 @@ void epoch(const EpochArgs& A) {
                 kb[na] = k;
                 na += k > fire_count(r, nf - 1);
             }
-#endif
-            int Q = 0;
             {
                 for (int t = na; t < (na + VW - 1) / VW * VW; ++t) {  // harmless values in the block's spare lanes
                     rb[t] = 1.0f;
@@ -198,6 +224,7 @@ void epoch(const EpochArgs& A) {
                 }
                 for (int l = 0; l < VW; ++l) Q += qv[l];
             }
+#endif
             if (Q > max_neg) Q = max_neg;  // cannot happen with the schedule's bound; guards the buffers
             for (int t = 0; t < na; ++t) {
                 const i32 j = jb[t];
