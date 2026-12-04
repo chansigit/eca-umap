@@ -135,7 +135,7 @@ void epoch(const EpochArgs& A) {
     const i64 nnz = A.ptr[n];
     const __m256 nfv = _mm256_set1_ps((float)nf), nf1v = _mm256_set1_ps((float)(nf - 1));
 #endif
-#pragma omp parallel num_threads(T) if (T > 1)
+#pragma omp parallel num_threads(team(T)) if (T > 1)
     {
         Buffers B(A.max_degree, max_neg);
         float* __restrict rb = (float*)__builtin_assume_aligned(B.rb, 64);

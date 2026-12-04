@@ -298,14 +298,34 @@ rule, in `api.cpp` (`Pin`):
 - Only when the team has one thread per CPU of the calling thread's set, as in a pool task, where cellgraph's
   `threads()` is the size of the set. Thread t then runs on the t-th CPU of the set.
 - With fewer threads than CPUs, nothing is pinned. On a shared machine the scheduler can then keep the threads
-  off busy CPUs. The first version pinned to the first CPUs of the set whatever the count: on a busy shared
-  compute node the test suite went from 11 s to 31 s, because its 2 to 8 threads were pinned to CPUs that other
-  work was using.
+  off busy CPUs. (The first version pinned to the first CPUs of the set whatever the count, and the test suite
+  went from 11 s to 31 s on a busy shared compute node. I blamed CPUs that other work was using. It was most
+  likely the bug described below: the fixed version runs the suite in 12.8 s.)
+- While pinned, every parallel region runs with the whole team or with one thread (`team()` in `eca_umap.hpp`),
+  so that libgomp keeps the same threads for the whole call (see the bug below).
 - At the end of the call, also after an error, every thread gets the caller's set back. The set is never widened
   or narrowed. A thread started afterwards gets the full set (checked).
 - `pin_threads=False` turns it off. Two calls at the same time in one process would pin to the same CPUs; they
   should pass False.
 - Not through `OMP_PROC_BIND`, for the reason above.
+
+**The first pinning (48ee9a8) stacked the threads on one CPU.** Job 54649409 (sh03-01n17, CPUs 0-15, one node)
+was meant to confirm it, and timed out instead: lymph at 16 pinned threads took 112.6 s against 0.72 s unpinned,
+pbmc_cross at 8 pinned threads on CPUs 0-7 48.2 s. On the session node, lung_zoom at 4 threads on CPUs 12-15 took
+15.7 s pinned against 0.69 s unpinned; `/proc/<pid>/task/*/status` showed three of the four threads allowed CPU 12
+alone. The cause is in libgomp. A parallel region with fewer threads than the one before ends the threads it
+leaves out, and a later, larger region starts new ones (a small program printing thread ids showed it; regions
+with one thread leave the pool alone). A new thread inherits the affinity of the thread that starts it, which is
+the calling thread, pinned to the first CPU. The kernel, the label propagation and the prune choose their thread
+counts by the size of the work, so this happened in every run. `OMP_PROC_BIND=close` (the measurements above) did
+not have the problem: libgomp keeps and binds its threads itself then.
+
+Fix: while pinned, `team(T)` gives every region with T > 1 the whole team, and regions of one thread stay serial.
+The sizes of the chunks are still computed from T. Also: no pinning when called from inside a parallel region, or
+when the runtime gives a smaller team (a thread limit). The test `test_pinned_threads_each_keep_a_cpu_of_their_own`
+samples `/proc/self/task` during a pinned call and fails if two threads are pinned to the same CPU. It fails with
+the old code and passes with the fix. Layouts are the same bit for bit (checksums; `check_threads.py` 1, 2, 3, 16
+threads). The tests that should have caught it checked only that the caller's CPU set comes back afterwards.
 
 **Parallel prune (q1, uncommitted).** Max, per-row counts and per-row copies in parallel from 65,536 edges per
 thread; same checksums.

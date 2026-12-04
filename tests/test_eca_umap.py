@@ -1,6 +1,7 @@
 """eca-umap's tests. Reference values from umap-learn 0.6 are stored in data/umap06.npz (bench/make_fixtures.py)."""
 
 import os
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -113,6 +114,38 @@ def test_pinned_threads_leave_the_callers_cpus_alone():
     pinned = eca_umap.umap(X, graph=G, seed=4, num_threads=len(before))  # one thread per CPU: pinned
     assert os.sched_getaffinity(0) == before
     assert np.array_equal(pinned, eca_umap.umap(X, graph=G, seed=4, num_threads=2, pin_threads=False))
+
+
+@pytest.mark.skipif(not hasattr(os, "sched_getaffinity") or len(os.sched_getaffinity(0)) < 2, reason="needs 2 or more CPUs")
+def test_pinned_threads_each_keep_a_cpu_of_their_own():
+    # libgomp ends the threads a smaller team leaves out and starts new ones later, which inherit the pinned calling
+    # thread's single CPU; so while pinned, every parallel region must use the whole team (team() in eca_umap.hpp)
+    X, _ = blobs(3000)
+    G = graph_of(X)
+    samples, done = [], threading.Event()
+
+    def sample():
+        while not done.is_set():
+            single = []
+            for t in os.listdir("/proc/self/task"):
+                try:
+                    with open(f"/proc/self/task/{t}/status") as f:
+                        allowed = f.read().split("Cpus_allowed_list:")[1].split()[0]
+                except (OSError, IndexError):
+                    continue
+                if "," not in allowed and "-" not in allowed:
+                    single.append(allowed)
+            samples.append(single)
+
+    th = threading.Thread(target=sample)
+    th.start()
+    try:
+        eca_umap.umap(X, graph=G, seed=4, num_threads=len(os.sched_getaffinity(0)))
+    finally:
+        done.set()
+        th.join()
+    assert any(samples), "no pinned thread seen"
+    assert all(len(s) == len(set(s)) for s in samples), "two threads pinned to one CPU"
 
 
 def test_blobs_are_separated():

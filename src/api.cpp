@@ -25,7 +25,8 @@ namespace {
 // end. The set itself is never widened or narrowed. Unpinned threads that spin at the barriers get stacked on one
 // core by the scheduler now and then, which makes a run 2 to 30 times slower; most often when the set spans two
 // NUMA nodes, but inside one as well (docs/experiments.md, "Threads and NUMA nodes"). With fewer threads than CPUs
-// nothing is pinned: on a shared machine the scheduler can then keep the threads off busy CPUs.
+// nothing is pinned: on a shared machine the scheduler can then keep the threads off busy CPUs. While pinned, every
+// parallel region runs with all the threads or one (team(), eca_umap.hpp), so libgomp keeps the same pinned threads.
 class Pin {
 #if defined(__linux__)
     cpu_set_t set_;
@@ -33,24 +34,30 @@ class Pin {
 
 public:
     explicit Pin(int threads) {
-        if (threads < 2 || sched_getaffinity(0, sizeof set_, &set_) != 0) return;  // the calling thread's set
-        if (CPU_COUNT(&set_) != threads) return;
+        if (threads < 2 || omp_in_parallel() || sched_getaffinity(0, sizeof set_, &set_) != 0) return;
+        if (CPU_COUNT(&set_) != threads) return;  // set_: the calling thread's set
         std::vector<int> cpus;
         for (int c = 0; c < CPU_SETSIZE; ++c)
             if (CPU_ISSET(c, &set_)) cpus.push_back(c);
-        T_ = threads;
-#pragma omp parallel num_threads(T_)
+        int full = 0;
+#pragma omp parallel num_threads(threads)
         {
-            cpu_set_t one;
-            CPU_ZERO(&one);
-            CPU_SET(cpus[omp_get_thread_num()], &one);
-            pthread_setaffinity_np(pthread_self(), sizeof one, &one);
+            if (omp_get_num_threads() == threads) {  // a smaller team (a thread limit): no pinning
+                cpu_set_t one;
+                CPU_ZERO(&one);
+                CPU_SET(cpus[omp_get_thread_num()], &one);
+                pthread_setaffinity_np(pthread_self(), sizeof one, &one);
+            }
+#pragma omp master
+            full = omp_get_num_threads() == threads;
         }
+        if (full) T_ = pinned_team = threads;
     }
     ~Pin() {
         if (T_ == 0) return;
 #pragma omp parallel num_threads(T_)
         pthread_setaffinity_np(pthread_self(), sizeof set_, &set_);
+        pinned_team = 0;
     }
 #else
 public:
@@ -61,6 +68,8 @@ public:
 };
 
 }  // namespace
+
+thread_local int pinned_team = 0;
 
 bool verbose() {
     static const bool v = [] {
@@ -91,14 +100,14 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
     // from 65,536 edges per thread: a maximum, per-row counts and per-row copies do not depend on the threads.
     const int T = (int)std::min<i64>(std::max(p.threads, 1), std::max<i64>(1, ptr[n] / 65536));
     float wmax = 0.0f;
-#pragma omp parallel for reduction(max : wmax) schedule(static) num_threads(T) if (T > 1)
+#pragma omp parallel for reduction(max : wmax) schedule(static) num_threads(team(T)) if (T > 1)
     for (i64 e = 0; e < ptr[n]; ++e) wmax = std::max(wmax, w[e]);
     const float thr = wmax / (float)(E > 10 ? E : E_default);
     Csr g;
     g.n = n;
     g.ptr.assign(n + 1, 0);
     std::vector<char> isolated(n, 1);
-#pragma omp parallel for schedule(static) num_threads(T) if (T > 1)
+#pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
     for (i64 i = 0; i < n; ++i) {
         i64 c = 0;
         char iso = 1;
@@ -112,7 +121,7 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
     for (i64 i = 0; i < n; ++i) g.ptr[i + 1] += g.ptr[i];
     g.idx.resize(g.ptr[n]);
     g.w.resize(g.ptr[n]);
-#pragma omp parallel for schedule(static) num_threads(T) if (T > 1)
+#pragma omp parallel for schedule(static) num_threads(team(T)) if (T > 1)
     for (i64 i = 0; i < n; ++i)
         for (i64 e = ptr[i], o = g.ptr[i]; e < ptr[i + 1]; ++e)
             if (!(w[e] < thr) && w[e] != 0.0f) { g.idx[o] = idx[e]; g.w[o++] = w[e]; }

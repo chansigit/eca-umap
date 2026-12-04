@@ -87,6 +87,11 @@ struct Clock {
     double wall, cpu;
 };
 bool verbose();
+// Threads of a parallel region that would use T. While eu::umap has pinned its team (api.cpp), every parallel region
+// uses all of the team or one thread: libgomp ends the threads a smaller team leaves out, and the ones it starts
+// later inherit the calling thread's affinity, a single CPU while it is pinned (docs/experiments.md).
+extern thread_local int pinned_team;
+inline int team(int T) { return T > 1 && pinned_team > 1 ? pinned_team : T; }
 Clock clock_now();
 void report(const char* what, const Clock& since);
 

@@ -241,7 +241,7 @@ Coarse coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed, int threads) {
         const int Tc = (int)std::min<i64>(threads, std::max<i64>(1, nc / 256));
         const int chunk = (int)std::min<i64>(1024, std::max<i64>(16, nc / (8 * (i64)Tc)));
         i64 newly = 0;
-#pragma omp parallel num_threads(Tc) if (Tc > 1) reduction(+ : newly)
+#pragma omp parallel num_threads(team(Tc)) if (Tc > 1) reduction(+ : newly)
         {
             std::vector<float> vote(parts, 0.0f);
             std::vector<i32> seen;
@@ -284,7 +284,7 @@ Coarse coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed, int threads) {
         if (newly == 0) break;
         unlabelled -= newly;
         // the next candidates: the marked nodes in node order, counted per block, then written and unmarked
-#pragma omp parallel for schedule(static, 1) num_threads(Tn) if (Tn > 1)
+#pragma omp parallel for schedule(static, 1) num_threads(team(Tn)) if (Tn > 1)
         for (int t = 0; t < Tn; ++t) {
             i64 k = 0;
             for (i64 j = t * blk, e = std::min(n, (t + 1) * blk); j < e; ++j) k += mark[j];
@@ -292,7 +292,7 @@ Coarse coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed, int threads) {
         }
         for (int t = 0; t < Tn; ++t) cnt[t + 1] += cnt[t];
         cand.resize(cnt[Tn]);
-#pragma omp parallel for schedule(static, 1) num_threads(Tn) if (Tn > 1)
+#pragma omp parallel for schedule(static, 1) num_threads(team(Tn)) if (Tn > 1)
         for (int t = 0; t < Tn; ++t) {
             i64 o = cnt[t];
             for (i64 j = t * blk, e = std::min(n, (t + 1) * blk); j < e;) {
