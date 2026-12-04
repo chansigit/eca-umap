@@ -7,7 +7,9 @@ first), brisc_umap; data.labels.npy: the pipeline's Leiden (msp_leiden_r1.0). La
 
 Metrics: knn = share of the 15 original-space neighbours among the 15 nearest in 2D; purity = share of the 15
 nearest in 2D with the cell's Leiden label; rho = Spearman of Leiden centroid distances, original space vs 2D;
-span = geometric mean of the 5-95 % ranges; edge = weighted median edge length / span. Times are indicative only.
+span = geometric mean of the 5-95 % ranges; edge = weighted median edge length / span; with r the distance of a cell
+from the layout's median and r90 its 90th percentile, reach = max r / r90 and far = share of cells beyond 3 x r90
+(groups thrown far from the rest, which span does not see). Times are indicative only.
 """
 
 import json
@@ -50,7 +52,10 @@ def metrics(Y, z, G, labels):
     o = np.argsort(lens)
     cw = np.cumsum(C.data[o])
     edge = float(lens[o][np.searchsorted(cw, cw[-1] / 2)]) / span
-    return dict(knn=float(knn), purity=float(purity), rho=float(rho), span=span, edge=edge)
+    r = np.linalg.norm(Y - np.median(Y, 0), axis=1)
+    r90 = np.quantile(r, 0.9)
+    return dict(knn=float(knn), purity=float(purity), rho=float(rho), span=span, edge=edge,
+                reach=float(r.max() / r90), far=float((r > 3 * r90).mean()))
 
 
 def main(out, paths):
@@ -89,7 +94,7 @@ def main(out, paths):
         with open(out, "w") as f:
             json.dump(results, f, indent=1)
         np.savez(out.removesuffix(".json") + f".{name}.npz", **layouts)
-        for key in ("knn", "purity", "rho", "span", "edge", "time"):
+        for key in ("knn", "purity", "rho", "span", "edge", "reach", "far", "time"):
             row = [f"{name:>10} {key:>6}"]
             for impl in ("brisc", "umap06", "eca"):
                 v = np.array([r[key] for r in R[impl] if key in r])

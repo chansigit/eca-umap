@@ -583,7 +583,103 @@ the image's umap-learn 0.5.12, as in production; seconds):
 - Not yet measured inside a pool task, whose numba caches are set up differently. umap-learn 0.5.12's import took
   6.3 to 6.7 s in every run here; umap-learn 0.6 with pynndescent 0.7 (the run directory's copy) took 1.5 to 1.7 s.
 
+## Groups thrown far from the rest (2026-12-04)
+
+Found on the example figure for the README: pbmc3k and the lymph node, each laid out by umap-learn 0.6's default
+(the 0.5 layout), by its new layout and by eca-umap, on the same graph, min_dist 0.5, seed 0. Rome, 16 CPUs, job
+54663184; `fig_layouts.py` and `fig_plot.py` in the run directory. On the lymph node, umap-learn's new layout and
+eca-umap both put the myeloid and mast cells, about 3,000 of 122,695, far from everything else. The rest of the
+layout ends up in a corner of the picture. The 0.5 layout does not do this, and neither does brisc. On pbmc3k the
+three layouts look alike.
+
+The quality comparison above missed it: its span is the 5–95 % range, which a few percent of cells far out do not
+move. `bench/quality.py` now also reports two more measures. Let r be each cell's distance from the layout's median
+and r90 its 90th percentile. Then:
+
+- reach = max r / r90;
+- far = the share of cells beyond 3 × r90.
+
+**How often.** Five datasets, seeds 0 to 2. Each cell gives reach (range over the seeds) / far. Sources:
+
+- umap-learn and brisc: Rome, 16 CPUs, job 54664213, `initvar.py`;
+- eca-umap: dev partition, 4 CPUs, job 54663965, `farjob.py`.
+
+| data | brisc | umap-learn, 0.5 layout | umap-learn, new layout | eca-umap | umap-learn new, PCA init | umap-learn new, coarse repulsion 1 |
+|---|---|---|---|---|---|---|
+| lung_zoom | 1.25 / 0 | 1.23–1.24 / 0 | 7.36–8.03 / 4.6 % | 7.61–7.66 / 4.6 % | 3.45–3.46 / 3.9 % | 8.05–8.31 / 4.6 % |
+| pbmc_T | 1.31 / 0 | 1.28–1.32 / 0 | 1.78–1.92 / 0 | 1.74–1.85 / 0 | 1.86–1.87 / 0 | 1.84–1.89 / 0 |
+| lung_cross | 1.23 / 0 | 1.14–1.17 / 0 | 2.10–2.19 / 0 | 2.21–2.36 / 0 | 2.13 / 0 | 2.12–2.23 / 0 |
+| pbmc_cross | 1.44 / 0 | 1.43–1.50 / 0 | 1.71–1.78 / 0 | 1.76–1.85 / 0 | 2.29–2.31 / 0 | 1.74–1.82 / 0 |
+| lymph | 1.37 / 0 | 1.46–1.57 / 0 | 9.41–10.11 / 2.8–2.9 % | 7.07–8.39 / 2.5 % | 4.75–4.77 / 1.9 % | 8.86–10.78 / 2.5–2.9 % |
+
+The new layout does this on two of the five datasets:
+
+- lung_zoom: one Leiden cluster of 808 cells;
+- lymph: myeloid and mast cells, about 3,000 cells.
+
+eca-umap throws out as many cells as umap-learn on lung_zoom (4.6 % at every seed) and slightly fewer on lymph
+(2.5 % against 2.8 to 2.9 %).
+
+**Where it comes from** (lymph, seed 0, `initcheck.py`). The graph is one connected component, also after
+pruning. The myeloid and mast cells have 2.9 % of their edge weight to other cells. umap-learn's recursive
+initialization, made exactly as `simplicial_set_embedding` makes it, already puts these cells at a median distance
+of 103.6 from the layout's median. That is 8.3 × r90, with 3,522 cells beyond 3 × r90. After the 200 Adam epochs
+they are at 102.8 (umap-learn) and 96.0 (eca-umap). So the initialization throws them out, and the main
+optimization neither causes it nor repairs it.
+
+**Options umap-learn 0.6 has itself:**
+
+- `recursive_repulsion_strength` 1 instead of 4 at the coarse levels changes nothing. A likely reason, not checked
+  level by level: Adam's step hardly depends on the size of a steady force, so a weaker push moves a group as far.
+- `init="pca"` with Adam halves the reach on lung_zoom and lymph, but 3.9 % and 1.9 % of the cells stay beyond
+  3 × r90.
+- `init="spectral"` with Adam was not tried.
+
+**Quality of the variants**, same job. rho is the Spearman correlation of distances between Leiden centres, data
+against layout, range over seeds 0 to 2. The other measures:
+
+- knn: the new layout and its variants keep slightly fewer neighbours than the 0.5 layout on lung_zoom (0.155 to
+  0.161 against 0.165 to 0.167) and on lung_cross (0.146 to 0.150 against 0.160 to 0.162), about as many
+  elsewhere;
+- purity: about the same, except on lung_cross, where the new layout's is a little lower (0.917 to 0.926
+  against 0.931 to 0.934).
+
+| data | brisc | 0.5 layout | new layout | PCA init | coarse repulsion 1 |
+|---|---|---|---|---|---|
+| lung_zoom | 0.491 | 0.530–0.575 | 0.526–0.563 | 0.546–0.571 | 0.532–0.551 |
+| pbmc_T | 0.843 | 0.835–0.844 | 0.879–0.903 | 0.911–0.913 | 0.890–0.906 |
+| lung_cross | 0.326 | 0.290–0.307 | 0.377–0.410 | 0.429–0.444 | 0.370–0.381 |
+| pbmc_cross | 0.421 | 0.396–0.430 | 0.380–0.499 | 0.615–0.619 | 0.394–0.502 |
+| lymph | 0.193 | 0.183–0.216 | 0.506–0.511 | 0.686–0.688 | 0.493–0.513 |
+
+**Neither layout keeps the distances.** Lymph, seed 0: distance of each group's centre from the T cells' centre,
+in units of the T–B distance.
+
+| | B | plasma | NK | myeloid | mast | fibroblast / stromal |
+|---|---|---|---|---|---|---|
+| Harmony coordinates (the data) | 1.00 | 1.29 | 1.24 | 2.43 | 2.78 | 3.24 |
+| umap-learn, 0.5 layout | 1.00 | 0.63 | 0.80 | 1.01 | 1.26 | 0.68 |
+| umap-learn, new layout | 1.00 | 0.76 | 0.69 | 6.32 | 5.17 | 0.45 |
+| eca-umap | 1.00 | 0.70 | 0.67 | 5.58 | 4.68 | 0.26 |
+
+- The 0.5 layout pulls the myeloid cells in next to the lymphocytes: 1.0 against 2.4 in the data.
+- The new layout pushes them out about 2.5 times too far.
+- Neither keeps the fibroblasts where they are.
+- The new layout's higher rho comes from ranking distances better overall, not from keeping the far groups at the
+  right distance.
+
+**What it means for eca-rsi** (read in the code, not measured). These all read the layout's coordinates:
+
+- zoom-in's islands: `umap_islands` in zmip/plan.py, the components of a kNN graph of the 2D layout;
+- standissect's fragments: Leiden on the 2D layout;
+- the UMAP figures the agents read.
+
+A group thrown out in pieces along a line, as on the lymph node, would come out as several islands or fragments.
+
 ## Open
+
+- **Groups thrown far from the rest** (section above). How to go on is the owner's decision; nothing is integrated
+  until then.
 
 - **STLI.** Mostly gone with n1 (4.7e7 left on lymph at one thread). The rest is probably the last blocks of the
   force loop, loaded 8 at a time right after the scalar copies and the padding wrote them. p2 suggests that moving
