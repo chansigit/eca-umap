@@ -81,6 +81,11 @@ ECA_UMAP_VERBOSE=1 taskset -c 3 build/kb/kbench raw/lymph 1 1         # one thre
   odd.
 - The Python harness (`bench/speed_one.py`) and kbench give different absolute times for the same kernel. One
   example is lymph, 9.4 s against 8.5 s. Compare only within one harness and one session.
+- GCC 14 does not always inline a lambda that is called from two places, and an `omp simd` loop inside a lambda
+  that is not inlined is not vectorized. The first try at pipelining (p1, below) put the row preparation and the
+  force loop into two lambdas: same checksum, but lymph took 26.4 to 28.0 s instead of 7.2 s because the force loop
+  came out scalar (`vsqrtss`, `vdivss`). After any restructuring, look at the disassembly
+  (`objdump -d --no-show-raw-insn`): the force loop must use `vsqrtps` and `vdivps` on ymm registers.
 
 ## Where the time goes
 
@@ -177,6 +182,8 @@ Overall (min of 2 runs, Slurm jobs):
 | Force loop unrolled by 2 or 3 blocks (u2, u3; build switch `-DUNR=n`) | lymph 9.42 to 9.65 s and 9.87 to 9.97 s against 8.45 to 8.80 s | The window is already full (see the model). More blocks per iteration most likely only add register pressure: AVX2 has 16 vector registers. |
 | v6: separate attraction and repulsion loops, with the rare capped repulsion (a negative closer than about 0.3) moved off the main path | lymph 8.34 s against 7.62 s (both with the new math) | The extra buffer copies cost more than the work saved: STLI 2.1e8 against 9.1e7, and store-queue stalls 8.3e8 against 5.6e7. |
 | v7: fused loops. Each (x, y) pair is loaded straight into vector registers (`vmovq`/`vmovhps`), with no buffer copies. | lymph 8.73 to 8.78 s against 7.53 to 7.61 s | 11 % fewer instructions and almost no STLI (2.1e7), but FP scheduler stalls were 5 times higher: 9.2e9 cycles against 1.7e9. On Zen 2 a load into a vector register holds an FP scheduler entry until its data arrives. With about 30 random loads per cell, the scheduler fills and the math waits. |
+| c1: the copies go through integer registers. Partner and negative coordinates are copied as raw bits (integer loads and stores, padding with the cell's own coordinates), and the force loop subtracts in vectors. | lymph 7.27 and 7.29 s against 7.24 and 7.32 s (same checksum) | The aim was to keep the scalar copies off the FP side, which the force loop is short of. They moved, but the pressure moved with them: integer register file stalls went from 7.4e7 to 5.9e8 cycles. And every block's chain now starts with a vector subtraction. Cycles unchanged (table below). |
+| p2: software pipelining. Row i+1 is prepared (scan, negatives, copies) before row i is computed, in two buffer sets, so the stores of the copies retire long before the force loop loads them. Aimed at the STLI. | lymph 7.74 and 7.78 s against 7.24 and 7.32 s (same checksum) | The STLI barely changed (1.84e8 → 1.70e8), so most of it is not between the copies and the force loop. The two buffer sets and the alternating rows cost 7 % more instructions, 26 % more mispredicted branches and 4.8 times the store-queue stalls. |
 | 16 lanes on Zen 4: AVX-512, 16-wide blocks (`-mprefer-vector-width=512`) | Siena, lymph 6.68 s against 6.40 s; pbmc_cross 3.60 against 3.37 s; lung_zoom 0.88 against 0.86 s | Zen 4 executes 512-bit operations as two 256-bit halves, so there is no extra throughput. Longer blocks also mean more padding per short row. The 512-bit width might pay on Skylake-SP or Sapphire Rapids (not measured). |
 
 The perf counters of m1, v6 and v7 (lymph, one thread, Rome):
@@ -192,6 +199,24 @@ The perf counters of m1, v6 and v7 (lymph, one thread, Rome):
 | reorder buffer full | 3.64e9 | 4.06e9 | 3.48e9 |
 | store queue full | 5.6e7 | 8.34e8 | 8.97e8 |
 
+Counters of c1 and p2 against their baseline s1 (325a941, the vector scan), lymph, one thread, Rome:
+
+| | s1 (kept) | c1 | p2 |
+|---|---|---|---|
+| cycles | 2.73e10 | 2.74e10 | 2.90e10 |
+| instructions | 3.57e10 | 3.54e10 | 3.82e10 |
+| mispredicted branches | 1.18e8 | 1.24e8 | 1.50e8 |
+| STLI | 1.84e8 | 1.80e8 | 1.70e8 |
+| FP register file full | 4.44e9 | 4.58e9 | 3.98e9 |
+| FP scheduler full | 2.34e9 | 2.70e9 | 2.40e9 |
+| reorder buffer full | 4.07e9 | 3.82e9 | 3.36e9 |
+| integer register file full | 7.4e7 | 5.90e8 | 5.93e8 |
+| store queue full | 8.5e7 | 1.42e8 | 4.05e8 |
+
+s1 has twice the STLI of m1 (1.84e8 against 9.1e7). A guess, not checked yet: the vector scan stores the packed
+indices of the firing edges 8 at a time, and the copy loop reads them back one by one right away; forwarding from
+a 32-byte store to 4-byte loads may fail there.
+
 ## Considered but not tried
 
 | idea | why not |
@@ -201,6 +226,68 @@ The perf counters of m1, v6 and v7 (lymph, one thread, Rome):
 | Number the cells in the coarsening order (locality) | It only helps the partner loads, and x1 shows that all random access together costs 0.15 s of 8.5 at 122k cells. |
 | Lower-degree polynomials, about 1e-4 error | The plan promises errors of order 1e-6. Not measured. Needs the owner's approval before it is tried. |
 | Edge weights in half precision | The plan says "test, then decide". Not tested yet: the weights are read only by the scan, and memory is not the bottleneck at these sizes. |
+
+## Threads and NUMA nodes
+
+The Rome nodes here have one EPYC 7502 (32 cores) split into two NUMA nodes of 16 cores (CPUs 0-15 and 16-31),
+with automatic NUMA balancing on (`/proc/sys/kernel/numa_balancing` = 1). A Slurm allocation often takes CPUs
+from both nodes.
+
+Job 54646440 on sh03-01n54 had 16 CPUs: 6-13 on node 0, and 16-19 and 21-24 on node 1. Each run below is one
+process of s1 (325a941) under `taskset`. Numbers are prune + initialization + layout, one per repeat:
+
+| run | lymph | lung_zoom |
+|---|---|---|
+| 16 threads, unbound (the default) | 10.97, 2.68, 3.83 s | 5.61, 6.28 s |
+| 16, pinned (`OMP_PROC_BIND=close OMP_PLACES=cores`) | 0.66, 0.66, 0.67 s | 0.11, 0.11 s |
+| 16, threads sleep at barriers (`OMP_WAIT_POLICY=passive`) | 0.80, 0.78 s | 0.16, 0.18 s |
+| 16, shorter spinning (`GOMP_SPINCOUNT=10000`) | 1.22, 1.13 s | 0.54, 0.54 s |
+| 16, unbound, memory interleaved over both nodes (`numactl --interleave=all`) | 9.42, 3.62 s | 6.12, 4.20 s |
+| 8 on one node, unbound | 1.13, 1.15 s | |
+| 8 split 4 + 4 over the two nodes, unbound | 13.22, 9.85, 1.16 s | |
+| 8 split 4 + 4, pinned | 1.15, 1.15 s | |
+
+All checksums were identical.
+
+**What happens.** `bench/threadmap.py` samples every 0.3 s which CPU each thread last ran on. In an unbound
+16-thread run, 0.6 s in, 13 of the 16 threads were on node 0's 8 CPUs, and 5 CPUs held two threads each. The
+scheduler took about 3 s to get back to 8 + 8. While two threads share a CPU, the other 14 spin at every barrier
+(libgomp spins about 300,000 times before it sleeps) until the slower one of the pair gets its time slice. An
+epoch then takes tens of milliseconds instead of 2.4. Once the threads are spread out, the layout runs at full
+speed: in the second unbound repeat the layout took 0.474 s. So the damage depends on how long the bad
+placement lasts: 1.2 to 13 s on lymph within one job.
+
+**Conclusions.**
+- The cause is the span over two NUMA nodes, not the number of threads. 8 threads on one node never failed. 8
+  threads split over two nodes failed 2 times out of 3.
+- It is not where the memory is. Interleaving the pages over both nodes changes nothing. The threads themselves
+  are pulled to one node, most likely by the scheduler's wake-up placement or by NUMA balancing.
+- Pinned threads never fail, and they are the fastest: lymph 0.66 s at 16 threads against 1.13 s at 8.
+- Threads that sleep at barriers (passive) make it harmless without pinning. They cost 20 % on lymph (0.79 s) and
+  50 % on lung_zoom (0.17 s against 0.11 s) compared with pinned threads.
+- A pool task of eca-rsi runs under `taskset` with one unbound thread per CPU. That is exactly the failing case
+  whenever the task's CPUs span both nodes.
+
+**Earlier observations, the same cause.**
+- sh03-01n13, CPUs 0-12 and 29-31 (both nodes): times jumped around for all builds. pbmc_cross took 0.96 to
+  10.2 s, and CPU time was 12 to 15 times the wall time.
+- sh03-01n25, CPUs 8-23 (both nodes), job 54642296: lymph at 16 unbound threads took 5.73 s (19bb0fd) and 10.83 s
+  (s1), against 0.84 and 0.66 s pinned. At 8 threads (CPUs 8-15, one node), pinning changed nothing.
+- sh03-01n43: 16 threads scaled normally. That allocation was probably inside one node; its CPUs were not
+  recorded.
+
+**Decision: open, the owner's.** The plan says eca-umap does not touch CPU affinity. The choices are:
+- pin the threads inside eca-umap for the duration of a call, inside the caller's CPU set, and restore it after;
+- passive waiting for eca-umap's own OpenMP runtime;
+- leave it to the caller.
+
+**Parallel prune (q1, uncommitted).** Max, per-row counts and per-row copies in parallel from 65,536 edges per
+thread; same checksums.
+- At 16 pinned threads: prune 0.016 → 0.008 s.
+- At 8 unbound threads on one node: the prune took 0.040 to 0.044 s, and the initialization was slower too (0.28
+  to 0.34 s against 0.21 to 0.23 s). Total 1.23 to 1.29 s against 1.13 to 1.15 s. The reason is not known. One
+  guess: the first parallel region pays for starting and placing the threads.
+- Kept out until the thread question is decided.
 
 ## Agreement with umap-learn 0.6
 
@@ -262,16 +349,10 @@ On lymph, peak memory above the Python process was about 90 MB for eca-umap, abo
 
 ## Open
 
-- **16 threads on one Rome node** (a 16-CPU allocation, CPUs 0-12 and 29-31):
-  - The times jumped around for all three builds. pbmc_cross took 0.96 to 10.2 s, and even the degree sums and hub
-    selection, which are trivially parallel, were 3 times slower than at 8 threads.
-  - CPU time was 12 to 15 times the wall time.
-  - On another Rome node, 16 threads scaled normally (lymph 0.98 s).
-  - Suspect: unbound OpenMP threads migrating or stacking on a core while the others spin at the barriers.
-  - Being tested: `OMP_PROC_BIND=close`, `OMP_PLACES=cores` against unbound threads.
-- **STLI between the copy phase and the force loop.** Scalar stores into the buffers are followed at once by vector
-  loads of the same buffers. Preparing row i+1 before computing row i (two buffer sets) would let the stores retire
-  first.
+- **Threads across two NUMA nodes**: see that section; the fix waits for the owner.
+- **STLI.** p2 showed that it does not come from the copies of the coordinates (see the counters above). Next
+  suspect: the packed indices of the vector scan. A fix would be to count the negatives inside the scan, or to keep
+  the packed indices in registers.
 - **Serial parts of the initialization.** At 8 threads on lymph the initialization is 0.20 s of 1.13. In it:
   - label propagation updates serially (level 2 runs 62 iterations);
   - `summed()` makes two passes;
