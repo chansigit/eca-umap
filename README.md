@@ -60,15 +60,19 @@ The statistical behaviour is umap-learn's; the implementation differs:
 
 ## Speed
 
-Rome (EPYC 7502), same graph and parameters (`min_dist` 0.5); eca-umap at commit 19bb0fd, timed from Python:
+Rome (EPYC 7502), same graph and parameters (`min_dist` 0.5), timed from Python, one process per run.
+eca-umap at commit 48c1ccd with pinned threads; umap-learn 0.6 and brisc from an earlier job on the same kind
+of node:
 
 | data | cells | eca-umap, 1 / 16 threads | umap-learn 0.6, 1 / 16 threads | brisc |
 |---|---|---|---|---|
-| lung zoom-in | 17,756 | 1.33 s / 0.27 s | 8.39 s / 1.01 s | 5.03 s |
-| PBMC68k cross-sample | 67,573 | 5.55 s / 0.61 s | 40.3 s / 3.98 s | 20.5 s |
-| lymph node | 122,695 | 10.07 s / 0.98 s | 73.6 s / 7.10 s | 37.5 s |
+| lung zoom-in | 17,756 | 0.89 s / 0.16 s | 8.39 s / 1.01 s | 5.03 s |
+| PBMC68k cross-sample | 67,573 | 3.73 s / 0.38 s | 40.3 s / 3.98 s | 20.5 s |
+| lymph node | 122,695 | 6.88 s / 0.62 s | 73.6 s / 7.10 s | 37.5 s |
 
-Peak memory on the lymph node data: about 90 MB above the Python process, against 370 MB for umap-learn.
+On the lymph node data with all of a node's 8 CPUs: 0.88 s on AMD Siena (EPYC 8224P), 1.80 s on Intel
+Skylake-SP (Xeon Gold 5118). Peak memory on the lymph node data: 90 MB (1 thread) to 125 MB (16 threads) above
+the Python process, against 370 MB for umap-learn.
 Layout quality was compared with umap-learn's own spread over its seeds on five datasets: neighbour
 preservation, cluster purity, distances between cluster centres, span and edge length. eca-umap's mean over 10
 seeds falls inside umap-learn's range over 10 seeds for every dataset and measure (lymph node: 30 seeds against
