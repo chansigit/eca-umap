@@ -149,6 +149,7 @@ These are in order. Each row was measured against the row before it.
 | New math. s^b as exp2(b·log2 s): log2 is a minimax x·P6(x) on [√½, √2) with absolute error 4.0e-7; exp2 uses the 1.5·2^23 rounding trick and a degree-5 polynomial with relative error 2.9e-7. tanh(u)/u uses Eigen's rational function. All three polynomials are evaluated by Estrin's scheme. | 0834dd8 | lymph 8.5 → 7.6 s (Rome). Siena 7.2 → 6.1 s. | The chain of each block is about 100 cycles shorter. Estrin's scheme has depth about log2(degree) where Horner's has depth = degree. One log2 serves both powers. |
 | Firing edges found 8 at a time (AVX2): two float multiplies and truncations per 8 edges, then a byte-table shuffle (`vpermd`) packs the firing ones | 325a941 | lymph 7.62 → 7.16 s; initialization 0.96 → 0.80 s (the coarse levels use the same kernel) | Identical firing sets, so the checksum is unchanged. About 3 instructions per edge instead of about 12; a cell has 23 edges, of which 7 fire in an epoch. |
 | Thread rule: one thread per 16,384 edges and at least 64 cells per thread (was one per 1,024 cells). Dynamic chunks of n / (8T) cells, clamped to 16..256. The projection sort of the hard negatives runs in parallel from 4,096 cells. | 325a941 | lymph initialization on Rome, 8 threads, together with the scan above: 0.282 → 0.204 s (the scan alone, at one thread: 0.931 → 0.781 s) | Coarse levels have few cells but many edges each, so they deserve threads. Even chunks balance the uneven rows. |
+| The negatives' indices are hashed in the copy loop itself; the buffer of indices (generated 8 at a time, then read back one by one) is gone | (this commit) | lymph, one thread: 7.24 and 7.27 → 7.14 and 7.13 s. Cycles −1.5 %. | 0.4 % more instructions, but the load queue was full 77 % less often (2.58e8 → 6.0e7 cycles): 23 fewer loads per cell and epoch. STLI fell only 8 % (1.83e8 → 1.68e8), so the index buffer was not the main STLI source either. One buffer less per thread. Same layouts bit for bit, with and without hard negatives (32 epochs, compared with the build of da5430d). |
 
 Overall (min of 2 runs, Slurm jobs):
 
@@ -311,6 +312,11 @@ These checks were made while porting. Each change above has to keep them.
   - 500 epochs: firings are identical; negatives differ on 6 edges.
 - **Kernel against the port** on the same schedule:
   - after 32 epochs, at most 1.7e-5 on a layout 41.6 wide; median 0.
+  - With hard negatives (`negative_selection_range` 2,000 on lung_zoom), they agree as closely up to 16 epochs
+    (5e-5), then part ways: 0.32 after 32 epochs, median 0.012. The build of 19bb0fd does the same (0.26, median
+    0.008). Each epoch ranks the cells by a projection of their coordinates, and a difference of 1e-5 swaps cells
+    that are nearly tied. A swapped cell draws its negatives from a shifted window, and the dynamics amplify that.
+    Only the first 16 epochs check the arithmetic there.
   - Against the port with per-edge counters, the difference grows to 2.0 after 32 epochs. The two schedules differ
     on a few edges and the layout's dynamics amplify that, so this comparison cannot check the arithmetic.
 

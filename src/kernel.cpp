@@ -103,18 +103,17 @@ constexpr Compact COMPACT{};
 // Per-thread buffers, 64-byte aligned.
 struct Buffers {
     float *rb, *bx, *by;
-    i32 *jb, *kb, *nb;
+    i32 *jb, *kb;
     void* mem;
     Buffers(size_t deg, size_t neg) {
         const size_t d = (deg + VW + 15) & ~(size_t)15, q = (neg + VW + 15) & ~(size_t)15, c = d + q;
-        mem = std::aligned_alloc(64, 4 * (d * 3 + q + 2 * c));
+        mem = std::aligned_alloc(64, 4 * (d * 3 + 2 * c));
         float* f = (float*)mem;
         rb = f;
         bx = f + d;
         by = bx + c;
         jb = (i32*)(by + c);
         kb = jb + d;
-        nb = kb + d;
     }
     ~Buffers() { std::free(mem); }
 };
@@ -144,7 +143,6 @@ void epoch(const EpochArgs& A) {
         float* __restrict by = (float*)__builtin_assume_aligned(B.by, 64);
         i32* __restrict jb = (i32*)__builtin_assume_aligned(B.jb, 64);
         i32* __restrict kb = (i32*)__builtin_assume_aligned(B.kb, 64);
-        i32* __restrict nb = (i32*)__builtin_assume_aligned(B.nb, 64);
 #pragma omp for schedule(dynamic, chunk)
         for (i64 i = 0; i < n; ++i) {
             const float xi = xy[2 * i], yi = xy[2 * i + 1];
@@ -215,16 +213,13 @@ void epoch(const EpochArgs& A) {
                     st = st < 0 ? 0 : (st > n - (i64)range ? n - (i64)range : st);
                     base = (u32)st;
                 }
-                for (int q0 = 0; q0 < Q; q0 += VW) {
-#pragma omp simd
-                    for (int l = 0; l < VW; ++l)
-                        nb[q0 + l] = (i32)(base + below(neg_hash(rs, (u32)(q0 + l)), range));
-                }
                 const float* src = A.neg_xy;
                 float* ox = bx + na;
                 float* oy = by + na;
+                // the hash right where the index is used: a buffer of indices written 8 at a time and read back
+                // one by one cost more loads than the scalar hash (experiments.md, c3)
                 for (int q = 0; q < Q; ++q) {
-                    const i32 k = nb[q];
+                    const i32 k = (i32)(base + below(neg_hash(rs, (u32)q), range));
                     ox[q] = xi - src[2 * k];
                     oy[q] = yi - src[2 * k + 1];
                 }
