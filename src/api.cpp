@@ -8,9 +8,59 @@
 #include <ctime>
 #include <vector>
 
+#include <omp.h>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
+
 #include "eca_umap.hpp"
 
 namespace eu {
+
+namespace {
+
+// When the team has one thread per CPU of the caller's CPU set (a pool task, cellgraph's threads()), thread t runs
+// only on the t-th of those CPUs for the duration of the call, and every thread gets the caller's set back at the
+// end. The set itself is never widened or narrowed. Unpinned threads that spin at the barriers get stacked on one
+// core by the scheduler now and then, which makes a run 2 to 30 times slower; most often when the set spans two
+// NUMA nodes, but inside one as well (docs/experiments.md, "Threads and NUMA nodes"). With fewer threads than CPUs
+// nothing is pinned: on a shared machine the scheduler can then keep the threads off busy CPUs.
+class Pin {
+#if defined(__linux__)
+    cpu_set_t set_;
+    int T_ = 0;
+
+public:
+    explicit Pin(int threads) {
+        if (threads < 2 || sched_getaffinity(0, sizeof set_, &set_) != 0) return;  // the calling thread's set
+        if (CPU_COUNT(&set_) != threads) return;
+        std::vector<int> cpus;
+        for (int c = 0; c < CPU_SETSIZE; ++c)
+            if (CPU_ISSET(c, &set_)) cpus.push_back(c);
+        T_ = threads;
+#pragma omp parallel num_threads(T_)
+        {
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(cpus[omp_get_thread_num()], &one);
+            pthread_setaffinity_np(pthread_self(), sizeof one, &one);
+        }
+    }
+    ~Pin() {
+        if (T_ == 0) return;
+#pragma omp parallel num_threads(T_)
+        pthread_setaffinity_np(pthread_self(), sizeof set_, &set_);
+    }
+#else
+public:
+    explicit Pin(int) {}
+#endif
+    Pin(const Pin&) = delete;
+    Pin& operator=(const Pin&) = delete;
+};
+
+}  // namespace
 
 bool verbose() {
     static const bool v = [] {
@@ -32,6 +82,7 @@ void report(const char* what, const Clock& since) {
 
 void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* anchor, const i64* sample, i64 m,
           const UmapParams& p, float* out) {
+    const Pin pin(p.pin ? p.threads : 1);
     const bool vb = verbose();
     Clock t0 = clock_now();
     const int E_default = n <= 10000 ? 500 : 200;

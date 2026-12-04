@@ -1,6 +1,7 @@
 // Standalone timing of eu::umap, no Python: kbench <dir> [threads] [reps] [epochs] [seed], <dir> written by
 // bench/dump_raw.py. Prints a checksum of the layout (equal checksums = identical layouts); ECA_UMAP_VERBOSE=1 also
-// prints the phase times. Build and use: docs/experiments.md, "How we measure".
+// prints the phase times; KBENCH_PIN=0 leaves the threads unpinned. Build and use: docs/experiments.md, "How we
+// measure".
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -36,6 +37,8 @@ int main(int argc, char** argv) {
     const auto sample = load<long long>(d + "/sample.bin");
     eu::UmapParams p;
     p.a = a; p.b = b; p.threads = threads; p.n_epochs = epochs; p.seed = (unsigned)seed;
+    const char* pin = std::getenv("KBENCH_PIN");
+    p.pin = !(pin && pin[0] == '0');
     std::vector<float> out(2 * n);
     for (int r = 0; r < reps; ++r)
         eu::umap(n, (const eu::i64*)ptr.data(), idx.data(), w.data(), anchor.data(),

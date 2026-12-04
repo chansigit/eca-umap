@@ -138,6 +138,7 @@ struct UmapParams {
     u64 seed = 0;
     int threads = 1;
     int kernel = 0;
+    bool pin = true;  // pin the threads one per CPU of the caller's CPU set for the call (api.cpp, Pin)
 };
 // The layout of a symmetric fuzzy graph given as CSR (rows sorted, no duplicates). Writes n x 2 float32 to out;
 // nodes without any edge get NaN, as umap-learn's UMAP class does.

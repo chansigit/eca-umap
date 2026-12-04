@@ -40,6 +40,7 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
         int64_t nsel
         uint64_t seed
         int threads, kernel
+        bint pin
 
     cdef cppclass Coarse:
         vector[int32_t] labels
@@ -105,11 +106,11 @@ def fuzzy_graph_csr(const int64_t[:, ::1] knn_idx, const float[:, ::1] knn_dist,
 
 def layout(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, const float[:, ::1] anchor,
            sample, double a, double b, int n_epochs, double gamma, double alpha0, int nsr, int64_t nsel,
-           uint64_t seed, int threads, int kernel):
+           uint64_t seed, int threads, int kernel, bint pin=True):
     cdef int64_t n = ptr.shape[0] - 1
     cdef UmapParams p
     p.a = a; p.b = b; p.gamma = gamma; p.alpha0 = alpha0; p.n_epochs = n_epochs; p.nsr = nsr; p.nsel = nsel
-    p.seed = seed; p.threads = threads; p.kernel = kernel
+    p.seed = seed; p.threads = threads; p.kernel = kernel; p.pin = pin
     out = np.empty((n, 2), dtype=np.float32)
     cdef float[:, ::1] o = out
     cdef const int64_t[::1] s

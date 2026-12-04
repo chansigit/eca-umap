@@ -290,10 +290,22 @@ at once. With `taskset -c 12-15` and `OMP_PROC_BIND=close OMP_PLACES=cores`, Pyt
 before `import eca_umap` and only CPU 12 after it. It kept that after the layout, and a thread started afterwards
 inherited CPU 12 alone. Every thread pool another library starts later would then share one core.
 
-**Decision: open, the owner's.** The plan says eca-umap does not touch CPU affinity. The choices are:
-- pin the threads inside eca-umap for the duration of a call, inside the caller's CPU set, and restore it after;
-- passive waiting for eca-umap's own OpenMP runtime;
-- leave it to the caller.
+**Decision (2026-12-03): eca-umap pins its own threads, for the duration of a call.** The plan said eca-umap
+would not touch CPU affinity. That rule came from brisc and eca-harmony, whose imports widen the CPU set to the
+whole job. Pinning inside the caller's set is a different thing, and the measurements above leave no real
+alternative: passive waiting costs 20 to 50 %, and leaving it to the caller leaves every pool task exposed. The
+rule, in `api.cpp` (`Pin`):
+- Only when the team has one thread per CPU of the calling thread's set, as in a pool task, where cellgraph's
+  `threads()` is the size of the set. Thread t then runs on the t-th CPU of the set.
+- With fewer threads than CPUs, nothing is pinned. On a shared machine the scheduler can then keep the threads
+  off busy CPUs. The first version pinned to the first CPUs of the set whatever the count: on a busy shared
+  compute node the test suite went from 11 s to 31 s, because its 2 to 8 threads were pinned to CPUs that other
+  work was using.
+- At the end of the call, also after an error, every thread gets the caller's set back. The set is never widened
+  or narrowed. A thread started afterwards gets the full set (checked).
+- `pin_threads=False` turns it off. Two calls at the same time in one process would pin to the same CPUs; they
+  should pass False.
+- Not through `OMP_PROC_BIND`, for the reason above.
 
 **Parallel prune (q1, uncommitted).** Max, per-row counts and per-row copies in parallel from 65,536 edges per
 thread; same checksums.

@@ -109,6 +109,7 @@ def umap(
     negative_selection_range=200_000,
     seed=0,
     num_threads=1,
+    pin_threads=True,
     _kernel=0,
 ):
     """UMAP layout (n x 2, float32) of `data` (n x d, d >= 2: PCA or batch-corrected coordinates).
@@ -116,6 +117,11 @@ def umap(
     Give the fuzzy graph (`graph`, e.g. scanpy's connectivities) or a kNN table (`knn_indices`, `knn_dists`,
     see fuzzy_graph). `data` only orients the layout: the initialization is anchored on its PCA. Nodes without
     edges get NaN. n_epochs None: 500 up to 10,000 nodes, else 200.
+
+    pin_threads: when `num_threads` equals the number of CPUs the calling thread may run on (a pool task, or
+    num_threads=len(os.sched_getaffinity(0))), each thread runs on one of those CPUs during the call, and every
+    thread gets the CPU set back afterwards. Unpinned threads are now and then stacked on one core, which makes a
+    run several times slower. With fewer threads than CPUs nothing is pinned. Pass False to never pin.
     """
     data = np.asarray(data)
     if data.ndim != 2 or data.shape[1] < 2:
@@ -154,4 +160,5 @@ def umap(
         int(seed) & 0xFFFFFFFFFFFFFFFF,
         int(num_threads),
         int(_kernel),
+        bool(pin_threads),
     )

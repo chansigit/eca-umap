@@ -1,5 +1,6 @@
 """eca-umap's tests. Reference values from umap-learn 0.6 are stored in data/umap06.npz (bench/make_fixtures.py)."""
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -100,6 +101,18 @@ def test_threads_do_not_change_the_layout():
     ys = [eca_umap.umap(X, graph=G, seed=4, num_threads=t) for t in (1, 2, 3, 8)]
     assert all(np.array_equal(ys[0], y) for y in ys[1:])
     assert not np.array_equal(ys[0], eca_umap.umap(X, graph=G, seed=5, num_threads=2))
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "sched_getaffinity") or len(os.sched_getaffinity(0)) < 2, reason="needs 2 or more CPUs"
+)
+def test_pinned_threads_leave_the_callers_cpus_alone():
+    X, _ = blobs(3000)
+    G = graph_of(X)
+    before = os.sched_getaffinity(0)
+    pinned = eca_umap.umap(X, graph=G, seed=4, num_threads=len(before))  # one thread per CPU: pinned
+    assert os.sched_getaffinity(0) == before
+    assert np.array_equal(pinned, eca_umap.umap(X, graph=G, seed=4, num_threads=2, pin_threads=False))
 
 
 def test_blobs_are_separated():
