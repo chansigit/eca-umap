@@ -559,6 +559,30 @@ The same at 48c1ccd (lp, n4), 1 and 16 threads, two runs each (job 54661669, sh0
 node): lung_zoom 0.886 and 0.887 s / 0.151 and 0.163 s; pbmc_cross 3.734 and 3.735 s / 0.372 and 0.379 s; lymph
 6.872 and 6.895 s / 0.613 and 0.629 s. Peak memory unchanged.
 
+**Inside eca-rsi's `cellgraph.graph()`** (the step that builds the graph, the Leiden clusterings and the UMAP; job
+54662078, Rome, 16 CPUs; eca-rsi unchanged, its steps timed one by one by `graphtime.py` in the run directory, with
+the image's umap-learn 0.5.12, as in production; seconds):
+
+| step | lymph (122,695) | pbmc_cross (67,573) | lung_zoom (17,756) |
+|---|---|---|---|
+| import brisc | 0.9 to 1.7 | 0.85 | 0.85 |
+| brisc's neighbour search | 0.66 | 0.31 | 0.23 |
+| scanpy's graph (`sc.pp.neighbors`), first call in a process: import umap-learn, then numba compiles | 6.7 + 3.6 | 6.3 + 3.4 | 6.4 + 3.3 |
+| the same, later calls | 0.66 | 0.35 | 0.08 |
+| Leiden at 0.3, 1.0 and 2.0 (igraph, one thread) | 6.6 + 6.8 + 6.7 | 3.6 + 3.7 + 3.6 | 0.65 + 0.57 + 0.56 |
+| brisc's UMAP (today) | 37.7 | 20.6 | 5.0 |
+| eca-umap on scanpy's graph | 0.62 | 0.41 | 0.17 |
+| `eca_umap.fuzzy_graph(fix_self_nn=True)` on brisc's neighbours | 0.08 | 0.04 | 0.01 |
+
+- `eca_umap.fuzzy_graph` on brisc's neighbours gives scanpy's connectivities bit for bit on all three datasets
+  (same pattern, same float32 values; also with umap-learn 0.6), so the Leiden clusterings cannot change. The plan
+  made that the condition for building the graph in eca-umap.
+- With eca-umap's UMAP, the graph would save about 10 s per process. Lymph's `graph()` would go from about 70 s to
+  about 23 s, and lung_zoom's from about 18 s to about 3 s.
+- What is left after that is Leiden: 20 of lymph's 23 s, on one thread.
+- Not yet measured inside a pool task, whose numba caches are set up differently. umap-learn 0.5.12's import took
+  6.3 to 6.7 s in every run here; umap-learn 0.6 with pynndescent 0.7 (the run directory's copy) took 1.5 to 1.7 s.
+
 ## Open
 
 - **STLI.** Mostly gone with n1 (4.7e7 left on lymph at one thread). The rest is probably the last blocks of the
