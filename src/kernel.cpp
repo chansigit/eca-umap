@@ -36,40 +36,36 @@ inline i32 as_i(float f) {
 }
 
 // log2 of a positive normal float: s = 2^e m, m in [sqrt(1/2), sqrt(2)), log2(m) = x P(x) with x = m - 1, P a
-// minimax polynomial evaluated by Estrin's scheme (short dependency chains); absolute error 4e-7
+// minimax polynomial of degree 4 evaluated by Estrin's scheme (short dependency chains); absolute error 1.5e-5
 inline float log2_(float s) {
     const u32 bits = (u32)as_i(s);
     const i32 e = (i32)(bits - 0x3f3504f3u) >> 23;  // 0x3f3504f3 = sqrt(1/2)
     const float x = as_f((i32)(bits - ((u32)e << 23))) - 1.0f;
-    const float x2 = x * x, x4 = x2 * x2;
-    const float p = (1.442699671e+00f + -7.213758826e-01f * x) + (4.804650247e-01f + -3.589618802e-01f * x) * x2 +
-                    ((2.972629070e-01f + -2.726975381e-01f * x) + 1.706328839e-01f * x2) * x4;
+    const float x2 = x * x;
+    const float p = (1.442577958e+00f + -7.202417850e-01f * x) +
+                    ((4.866863191e-01f + -3.945752084e-01f * x) + 2.526590824e-01f * x2) * x2;
     return (float)e + x * p;
 }
 
 // 2^y, y clamped to [-125, 126]: y = n + f with f in [-1/2, 1/2] (n by the 1.5 * 2^23 rounding trick), 2^f a
-// minimax polynomial (Estrin); relative error 3e-7
+// minimax polynomial of degree 3 (Estrin); relative error 7.5e-5
 inline float exp2_(float y) {
     y = std::min(std::max(y, -125.0f), 126.0f);
     const float t = y + 12582912.0f;
     const float f = y - (t - 12582912.0f);
     const i32 n = as_i(t) - 0x4b400000;
-    const float f2 = f * f, f4 = f2 * f2;
-    const float q = (1.000000119e+00f + 6.931469440e-01f * f) + (2.402212024e-01f + 5.550713465e-02f * f) * f2 +
-                    (9.675515816e-03f + 1.327637699e-03f * f) * f4;
+    const float f2 = f * f;
+    const float q = (9.999280572e-01f + 6.932609677e-01f * f) + (2.426111251e-01f + 5.517164245e-02f * f) * f2;
     return as_f((i32)((u32)as_i(q) + ((u32)n << 23)));
 }
 
-// tanh(u) / u as a function of u^2 for u <= TANH_C: Eigen's rational float tanh, evaluated by Estrin's scheme; relative
-// error 3e-7
-constexpr float TANH_C2 = 7.90531110763549805f * 7.90531110763549805f;
+// tanh(u) / u as a function of v = u^2 for u <= TANH_C: a rational function of degrees 2 and 2 in v, fitted on
+// [0, TANH_C]; relative error 5.1e-5. Above TANH_C the kernel takes tanh(u) = 1, off by at most 1 - tanh(4.97) = 9.6e-5
+constexpr float TANH_C2 = 4.97f * 4.97f;
 inline float tanh_over_u(float u2) {
-    const float x2 = u2 * u2, x4 = x2 * x2;
-    const float p = (4.89352455891786e-03f + 6.37261928875436e-04f * u2) +
-                    (1.48572235717979e-05f + 5.12229709037114e-08f * u2) * x2 +
-                    ((-8.60467152213735e-11f + 2.00018790482477e-13f * u2) + -2.76076847742355e-16f * x2) * x4;
-    const float q = (4.89352518554385e-03f + 2.26843463243900e-03f * u2) +
-                    (1.18534705686654e-04f + 1.19825839466702e-06f * u2) * x2;
+    const float v2 = u2 * u2;
+    const float p = (9.999499321e-01f + 1.025096998e-01f * u2) + 6.734043127e-04f * v2;
+    const float q = (1.0f + 4.355342686e-01f * u2) + 1.284803357e-02f * v2;
     return p / q;
 }
 
@@ -140,7 +136,7 @@ void epoch(const EpochArgs& A) {
     const int nf = A.epoch;
     const float rcn = A.c_neg;
     const float a = A.a, b = A.b, att_k = -2.0f * A.a * A.b * A.attr_scale;
-    const float K = A.rep_k, ig = A.inv_gamma, gcap = A.gcap, gi = A.gcap * A.inv_gamma;
+    const float K = A.rep_k, ig = A.inv_gamma, gcap = A.gcap, gi = A.gcap * A.inv_gamma, igg = ig * ig;
     const float b1 = A.b1, b2 = A.b2, alpha = A.alpha, ibc1 = A.inv_bc1, ibc2 = A.inv_bc2;
     const int max_neg = A.max_degree * ((int)std::ceil(2.0f * rcn) + 2) + 16;
     const float* xy = A.xy;
@@ -269,7 +265,7 @@ void epoch(const EpochArgs& A) {
                     const float num = att ? att_k * sb : K;
                     const float d1 = att ? ss : ss + 0.001f;
                     const float g = num / (d1 * (a * sb + 1.0f));
-                    const float u2 = g * g * ss * ig * ig;
+                    const float u2 = g * (g * (ss * igg));  // two multiplies after g, not four
                     const float rep = u2 <= TANH_C2 ? gi * g * tanh_over_u(u2) : gcap / std::sqrt(ss);
                     float f = att ? g : rep;
                     f = s > 0.0f ? f : 0.0f;

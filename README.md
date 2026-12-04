@@ -54,7 +54,8 @@ The statistical behaviour is umap-learn's; the implementation differs:
 - Each edge's schedule is computed in closed form instead of with per-edge counters. The two differ by one
   firing at most, where float rounding lands on an integer.
 - The anchor's PCA uses the sample covariance, not a randomized SVD.
-- Powers and tanh use polynomial approximations, with relative errors of order 1e-6.
+- Powers and tanh use low-degree polynomial and rational approximations: each force is within about 1.4e-4
+  of the exact value (relative). Quality against umap-learn does not change (below).
 - No densMAP, no `transform`, no aligned or parametric UMAP, Euclidean only.
 
 ## Speed
@@ -68,11 +69,10 @@ Rome (EPYC 7502), same graph and parameters (`min_dist` 0.5); eca-umap at commit
 | lymph node | 122,695 | 10.07 s / 0.98 s | 73.6 s / 7.10 s | 37.5 s |
 
 Peak memory on the lymph node data: about 90 MB above the Python process, against 370 MB for umap-learn.
-Layout quality was compared with umap-learn's own spread over 5 seeds on five datasets (neighbour
-preservation, cluster purity, distances between cluster centres, span, edge length). All fall within it
-except two on the lymph node data: purity is higher (0.856 against 0.791 to 0.855), and the distances between
-cluster centres are kept slightly less well (Spearman 0.503 against 0.506 to 0.548). Every experiment behind
-these numbers, kept or rejected, is in [docs/experiments.md](docs/experiments.md).
+Layout quality was compared with umap-learn's own spread over its seeds on five datasets: neighbour
+preservation, cluster purity, distances between cluster centres, span and edge length. eca-umap's mean over 10
+seeds falls inside umap-learn's range over 10 seeds for every dataset and measure (lymph node: 30 seeds against
+20). Every experiment behind these numbers, kept or rejected, is in [docs/experiments.md](docs/experiments.md).
 
 ## Build
 

@@ -33,7 +33,7 @@ class BuildExt(build_ext):
                 f.write(f'#define EU_NS k_{name}\n#include "{kernel}"\n')
             objects += self.compiler.compile(
                 [src], output_dir=tmp, include_dirs=["src"],
-                extra_postargs=COMMON + flags + ["-ffp-contract=fast"])
+                extra_postargs=COMMON + flags + ["-ffp-contract=fast", "-fno-loop-unroll-and-jam"])
         ext.extra_objects = objects
         super().build_extension(ext)
 

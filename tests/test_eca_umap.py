@@ -81,8 +81,12 @@ def test_closed_form_schedule_close_to_counters():
         assert abs(int(gc.sum()) - int(gx.sum())) <= 5
 
 
-@pytest.mark.parametrize("nsel", [200_000, 500])
-def test_kernel_matches_the_port(nsel):
+# With hard negatives (nsel 500) only 4 epochs: a cell's rank in the projection can swap with a nearly tied one's, and
+# the layouts part ways (docs/experiments.md). The kernel's math is off by up to 1.4e-4; Adam's first steps amplify
+# that for cells whose forces nearly cancel, hence the max of 1e-2 against moves of 0.4 to 1. A wrong lane or negative
+# would move most cells (the median) or some by a whole step (the max).
+@pytest.mark.parametrize("nsel,epochs", [(200_000, 9), (500, 5)])
+def test_kernel_matches_the_port(nsel, epochs):
     X, _ = blobs(3000)
     ptr, idx, w = csr_parts(graph_of(X))
     xy0 = (np.random.default_rng(0).normal(size=(3000, 2)) * 10).astype(np.float32)
@@ -90,9 +94,10 @@ def test_kernel_matches_the_port(nsel):
     out = []
     for kernel in (2, 0):  # the line-by-line port on the closed-form schedule; the optimized kernel
         xy = xy0.copy()
-        _core._optimize(ptr, idx, w, xy, a, b, 9, 1.0, 1.0, 5, nsel, True, False, 3, 2, kernel)
+        _core._optimize(ptr, idx, w, xy, a, b, epochs, 1.0, 1.0, 5, nsel, True, False, 3, 2, kernel)
         out.append(xy)
-    assert np.abs(out[0] - out[1]).max() < 1e-3
+    d = np.abs(out[0] - out[1])
+    assert d.max() < 1e-2 and np.median(d) < 1e-5
     assert np.abs(out[0] - xy0).max() > 0.01
 
 
