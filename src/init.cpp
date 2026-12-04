@@ -7,7 +7,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cmath>
+#include <cstring>
 #include <numeric>
+
+#include <omp.h>
 
 namespace eu {
 
@@ -99,41 +102,50 @@ template <class W>
 CsrD summed(const std::vector<i64>& wptr, const std::vector<i32>& widx, const std::vector<W>& ww,
             const std::vector<i32>& lab, i64 parts, const std::vector<i64>& pptr, const std::vector<i32>& members,
             int threads) {
+    // one pass: each thread appends its parts' rows to its own buffer, then the rows are copied into place
     CsrD S;
     S.n = parts;
     S.ptr.assign(parts + 1, 0);
-    std::vector<i64> len(parts);
-    for (int pass = 0; pass < 2; ++pass) {
+    std::vector<i64> len(parts), at(parts);
+    std::vector<int> who(parts);
+    std::vector<std::vector<i32>> qb(std::max(threads, 1));
+    std::vector<std::vector<double>> wb(std::max(threads, 1));
 #pragma omp parallel num_threads(threads) if (threads > 1)
-        {
-            std::vector<double> acc(parts, 0.0);
-            std::vector<i32> touched;
+    {
+        const int me = omp_get_thread_num();
+        std::vector<i32>& Qs = qb[me];
+        std::vector<double>& Ws = wb[me];
+        std::vector<double> acc(parts, 0.0);
+        std::vector<i32> touched;
 #pragma omp for schedule(dynamic, 64)
-            for (i64 P = 0; P < parts; ++P) {
-                touched.clear();
-                for (i64 t = pptr[P]; t < pptr[P + 1]; ++t) {
-                    const i32 i = members[t];
-                    for (i64 e = wptr[i]; e < wptr[i + 1]; ++e) {
-                        const i32 Q = lab[widx[e]];
-                        if (acc[Q] == 0.0) touched.push_back(Q);
-                        acc[Q] += (double)ww[e];
-                    }
+        for (i64 P = 0; P < parts; ++P) {
+            touched.clear();
+            for (i64 t = pptr[P]; t < pptr[P + 1]; ++t) {
+                const i32 i = members[t];
+                for (i64 e = wptr[i]; e < wptr[i + 1]; ++e) {
+                    const i32 Q = lab[widx[e]];
+                    if (acc[Q] == 0.0) touched.push_back(Q);
+                    acc[Q] += (double)ww[e];
                 }
-                if (pass == 0) {
-                    len[P] = (i64)touched.size();
-                } else {
-                    std::sort(touched.begin(), touched.end());
-                    i64 o = S.ptr[P];
-                    for (i32 Q : touched) { S.idx[o] = Q; S.w[o++] = acc[Q]; }
-                }
-                for (i32 Q : touched) acc[Q] = 0.0;
+            }
+            std::sort(touched.begin(), touched.end());
+            who[P] = me;
+            at[P] = (i64)Qs.size();
+            len[P] = (i64)touched.size();
+            for (i32 Q : touched) {
+                Qs.push_back(Q);
+                Ws.push_back(acc[Q]);
+                acc[Q] = 0.0;
             }
         }
-        if (pass == 0) {
-            for (i64 P = 0; P < parts; ++P) S.ptr[P + 1] = S.ptr[P] + len[P];
-            S.idx.resize(S.ptr[parts]);
-            S.w.resize(S.ptr[parts]);
-        }
+    }
+    for (i64 P = 0; P < parts; ++P) S.ptr[P + 1] = S.ptr[P] + len[P];
+    S.idx.resize(S.ptr[parts]);
+    S.w.resize(S.ptr[parts]);
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+    for (i64 P = 0; P < parts; ++P) {
+        std::copy_n(qb[who[P]].data() + at[P], len[P], S.idx.data() + S.ptr[P]);
+        std::copy_n(wb[who[P]].data() + at[P], len[P], S.w.data() + S.ptr[P]);
     }
     return S;
 }
@@ -143,20 +155,19 @@ CsrD summed(const std::vector<i64>& wptr, const std::vector<i32>& widx, const st
 Csr transition(const CsrD& S, int threads) {
     const i64 n = S.n;
     std::vector<double> inv(n);
-    for (i64 P = 0; P < n; ++P) {
-        double out = 0.0;
-        for (i64 e = S.ptr[P]; e < S.ptr[P + 1]; ++e)
-            if (S.idx[e] != P) out += S.w[e];
-        inv[P] = 1.0 / (out > 0.0 ? out : 1.0);
-    }
     Csr T;
     T.n = n;
     T.ptr.assign(n + 1, 0);
+#pragma omp parallel for schedule(dynamic, 256) num_threads(threads) if (threads > 1)
     for (i64 P = 0; P < n; ++P) {
+        double out = 0.0;  // in row order, as before
         i64 c = 0;
-        for (i64 e = S.ptr[P]; e < S.ptr[P + 1]; ++e) c += S.idx[e] != P;
-        T.ptr[P + 1] = T.ptr[P] + c;
+        for (i64 e = S.ptr[P]; e < S.ptr[P + 1]; ++e)
+            if (S.idx[e] != P) { out += S.w[e]; ++c; }
+        inv[P] = 1.0 / (out > 0.0 ? out : 1.0);
+        T.ptr[P + 1] = c;
     }
+    for (i64 P = 0; P < n; ++P) T.ptr[P + 1] += T.ptr[P];
     T.idx.resize(T.ptr[n]);
     T.w.resize(T.ptr[n]);
 #pragma omp parallel for schedule(dynamic, 256) num_threads(threads) if (threads > 1)
@@ -211,22 +222,31 @@ Coarse coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed, int threads) {
     // last such label in neighbour order on ties) if that weight reaches 1 (top level, fuzzy weights) or a share
     // of the node's total (coarse levels, transition weights). Only nodes next to a newly labelled node can change,
     // so only those are re-evaluated; the result equals evaluating every node every iteration.
+    // Everything runs in parallel: the votes, the new labels, marking the unlabelled neighbours of the newly
+    // labelled nodes, and collecting the marked nodes in node order (a scan of the marks, which also clears them).
     const bool top = L == nullptr;
-    std::vector<i32> cand, res, next;
+    std::vector<i32> cand, res;
     for (i64 i = 0; i < n; ++i)
         if (lab[i] < 0) cand.push_back((i32)i);
     std::vector<char> mark(n, 0);
     i64 unlabelled = (i64)cand.size();
     const i64 unlabelled0 = unlabelled;
+    const int Tn = (int)std::min<i64>(threads, std::max<i64>(1, n / 8192));  // for scans of all n marks
+    const i64 blk = (n + Tn - 1) / Tn;
+    std::vector<i64> cnt(Tn + 1, 0);
     for (int it = 0; it < N_ITER && !cand.empty(); ++it) {
         ++C.iterations;
-        res.assign(cand.size(), -1);
-#pragma omp parallel num_threads(threads) if (threads > 1 && cand.size() > 4096)
+        const i64 nc = (i64)cand.size();
+        res.assign(nc, -1);
+        const int Tc = (int)std::min<i64>(threads, std::max<i64>(1, nc / 256));
+        const int chunk = (int)std::min<i64>(1024, std::max<i64>(16, nc / (8 * (i64)Tc)));
+        i64 newly = 0;
+#pragma omp parallel num_threads(Tc) if (Tc > 1) reduction(+ : newly)
         {
             std::vector<float> vote(parts, 0.0f);
             std::vector<i32> seen;
-#pragma omp for schedule(dynamic, 1024)
-            for (i64 c = 0; c < (i64)cand.size(); ++c) {
+#pragma omp for schedule(dynamic, chunk)
+            for (i64 c = 0; c < nc; ++c) {
                 const i32 i = cand[c];
                 seen.clear();
                 double total = 0.0;
@@ -247,24 +267,41 @@ Coarse coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed, int threads) {
                 }
                 res[c] = pick;
             }
-        }
-        next.clear();
-        i64 newly = 0;
-        for (size_t c = 0; c < cand.size(); ++c)
-            if (res[c] >= 0) { lab[cand[c]] = res[c]; ++newly; }
-        if (newly == 0) break;
-        unlabelled -= newly;
-        for (size_t c = 0; c < cand.size(); ++c) {
-            if (res[c] < 0) continue;
-            const i32 i = cand[c];
-            for (i64 e = G.ptr[i]; e < G.ptr[i + 1]; ++e) {
-                const i32 j = G.idx[e];
-                if (lab[j] < 0 && !mark[j]) { mark[j] = 1; next.push_back(j); }
+            // (all votes read the labels of the previous iteration: the loop above ends with a barrier)
+#pragma omp for schedule(static)
+            for (i64 c = 0; c < nc; ++c)
+                if (res[c] >= 0) { lab[cand[c]] = res[c]; ++newly; }
+#pragma omp for schedule(dynamic, chunk)
+            for (i64 c = 0; c < nc; ++c) {
+                if (res[c] < 0) continue;
+                const i32 i = cand[c];
+                for (i64 e = G.ptr[i]; e < G.ptr[i + 1]; ++e) {
+                    const i32 j = G.idx[e];
+                    if (lab[j] < 0) __atomic_store_n(&mark[j], (char)1, __ATOMIC_RELAXED);  // idempotent
+                }
             }
         }
-        std::sort(next.begin(), next.end());
-        for (i32 j : next) mark[j] = 0;
-        cand.swap(next);
+        if (newly == 0) break;
+        unlabelled -= newly;
+        // the next candidates: the marked nodes in node order, counted per block, then written and unmarked
+#pragma omp parallel for schedule(static, 1) num_threads(Tn) if (Tn > 1)
+        for (int t = 0; t < Tn; ++t) {
+            i64 k = 0;
+            for (i64 j = t * blk, e = std::min(n, (t + 1) * blk); j < e; ++j) k += mark[j];
+            cnt[t + 1] = k;
+        }
+        for (int t = 0; t < Tn; ++t) cnt[t + 1] += cnt[t];
+        cand.resize(cnt[Tn]);
+#pragma omp parallel for schedule(static, 1) num_threads(Tn) if (Tn > 1)
+        for (int t = 0; t < Tn; ++t) {
+            i64 o = cnt[t];
+            for (i64 j = t * blk, e = std::min(n, (t + 1) * blk); j < e;) {
+                u64 w8;
+                if (j + 8 <= e && (std::memcpy(&w8, &mark[j], 8), w8 == 0)) { j += 8; continue; }  // 8 unmarked
+                if (mark[j]) { cand[o++] = (i32)j; mark[j] = 0; }
+                ++j;
+            }
+        }
     }
     C.propagated = unlabelled0 - unlabelled;
 

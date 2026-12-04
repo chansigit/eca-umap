@@ -36,26 +36,34 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
     Clock t0 = clock_now();
     const int E_default = n <= 10000 ? 500 : 200;
     const int E = p.n_epochs > 0 ? p.n_epochs : E_default;
-    // edges below w_max / n_epochs never fire; umap-learn drops them before the initialization too
+    // edges below w_max / n_epochs never fire; umap-learn drops them before the initialization too. In parallel
+    // from 65,536 edges per thread: a maximum, per-row counts and per-row copies do not depend on the threads.
+    const int T = (int)std::min<i64>(std::max(p.threads, 1), std::max<i64>(1, ptr[n] / 65536));
     float wmax = 0.0f;
+#pragma omp parallel for reduction(max : wmax) schedule(static) num_threads(T) if (T > 1)
     for (i64 e = 0; e < ptr[n]; ++e) wmax = std::max(wmax, w[e]);
     const float thr = wmax / (float)(E > 10 ? E : E_default);
     Csr g;
     g.n = n;
     g.ptr.assign(n + 1, 0);
     std::vector<char> isolated(n, 1);
+#pragma omp parallel for schedule(static) num_threads(T) if (T > 1)
     for (i64 i = 0; i < n; ++i) {
         i64 c = 0;
+        char iso = 1;
         for (i64 e = ptr[i]; e < ptr[i + 1]; ++e) {
-            if (w[e] != 0.0f) isolated[i] = 0;
+            if (w[e] != 0.0f) iso = 0;
             c += !(w[e] < thr) && w[e] != 0.0f;
         }
-        g.ptr[i + 1] = g.ptr[i] + c;
+        isolated[i] = iso;
+        g.ptr[i + 1] = c;
     }
+    for (i64 i = 0; i < n; ++i) g.ptr[i + 1] += g.ptr[i];
     g.idx.resize(g.ptr[n]);
     g.w.resize(g.ptr[n]);
-    for (i64 i = 0, o = 0; i < n; ++i)
-        for (i64 e = ptr[i]; e < ptr[i + 1]; ++e)
+#pragma omp parallel for schedule(static) num_threads(T) if (T > 1)
+    for (i64 i = 0; i < n; ++i)
+        for (i64 e = ptr[i], o = g.ptr[i]; e < ptr[i + 1]; ++e)
             if (!(w[e] < thr) && w[e] != 0.0f) { g.idx[o] = idx[e]; g.w[o++] = w[e]; }
 
     if (vb) report("prune", t0);
