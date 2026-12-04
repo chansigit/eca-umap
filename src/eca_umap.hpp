@@ -60,14 +60,13 @@ inline int neg_total(float rc, int m) {
     return t > 0 ? t : 0;
 }
 inline int negatives_closed(float r, float rc, int n, int k) {
-    int tp = 0;
-    if (k >= 2) {
-        int p = (int)std::ceil((float)(k - 1) / r);
-        if (fire_count(r, p) < k - 1) ++p;
-        else if (p > 1 && fire_count(r, p - 1) >= k - 1) --p;
-        tp = neg_total(rc, p);
-    }
-    return neg_total(rc, n) - tp;
+    // without branches, so that a vector loop can run it: p is the epoch of the (k-1)-th firing
+    const int km = k - 1;
+    int p = (int)std::ceil((float)km / r);
+    const int inc = fire_count(r, p) < km;
+    const int dec = (inc == 0) & (p > 1) & (fire_count(r, p - 1) >= km);
+    p += inc - dec;
+    return neg_total(rc, n) - (k >= 2) * neg_total(rc, p);  // a product, not ?: -- GCC vectorizes only this
 }
 
 // ---------------------------------------------------------------- optimizer

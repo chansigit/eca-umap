@@ -6,7 +6,8 @@ from Cython.Build import cythonize
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 
-COMMON = ["-O3", "-std=c++17", "-fopenmp", "-fno-math-errno", "-fno-trapping-math", "-fvisibility=hidden", "-g0"]
+COMMON = ["-O3", "-std=c++17", "-fopenmp", "-fno-math-errno", "-fno-trapping-math", "-fvisibility=hidden"]
+COMMON.append("-g1" if os.environ.get("ECA_UMAP_LINES") else "-g0")  # line tables for perf annotate
 # No -ffast-math anywhere. The baseline part keeps float operations in program order (no FMA contraction), so the
 # coarse graphs match umap-learn's bit for bit.
 BASE = COMMON + ["-march=x86-64", "-mtune=generic", "-ffp-contract=off"]
@@ -42,6 +43,7 @@ ext = Extension(
     sources=["eca_umap/_core.pyx", "src/graph.cpp", "src/init.cpp", "src/layout.cpp", "src/api.cpp",
              "src/dispatch.cpp"],
     include_dirs=["src"],
+    depends=["src/eca_umap.hpp", "src/kernel.cpp"],
     language="c++",
     extra_compile_args=BASE,
     extra_link_args=["-fopenmp"],

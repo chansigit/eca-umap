@@ -7,6 +7,7 @@
 // tanh), then apply the lazy Adam step and write the node's new coordinates to the other buffer.
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 
 #include "eca_umap.hpp"
@@ -94,55 +95,91 @@ inline float tanh_over_u(float u2) {
 
 }  // namespace
 
+// Lanes of this build's float vectors. The vector loops below run over whole blocks of VW lanes (a block's lanes
+// beyond the data are masked or padded with zeros, which add nothing): with a trip count unknown at compile time and
+// rows of only a few dozen interactions, the compiler's own vector loops would spend most of their time in scalar
+// prologues and epilogues.
+#if defined(__AVX__)
+constexpr int VW = 8;
+#else
+constexpr int VW = 4;
+#endif
+
+// Per-thread buffers, 64-byte aligned.
+struct Buffers {
+    float *rb, *bx, *by;
+    i32 *jb, *kb, *nb;
+    void* mem;
+    Buffers(size_t deg, size_t neg) {
+        const size_t d = (deg + VW + 15) & ~(size_t)15, q = (neg + VW + 15) & ~(size_t)15, c = d + q;
+        mem = std::aligned_alloc(64, 4 * (d * 3 + q + 2 * c));
+        float* f = (float*)mem;
+        rb = f;
+        bx = f + d;
+        by = bx + c;
+        jb = (i32*)(by + c);
+        kb = jb + d;
+        nb = kb + d;
+    }
+    ~Buffers() { std::free(mem); }
+};
+
 void epoch(const EpochArgs& A) {
     const i64 n = A.n;
     const int nf = A.epoch;
     const float rcn = A.c_neg;
-    const float a = A.a, b = A.b, m2ab = -2.0f * A.a * A.b, attr = A.attr_scale;
+    const float a = A.a, b = A.b, att_k = -2.0f * A.a * A.b * A.attr_scale;
     const float K = A.rep_k, ig = A.inv_gamma, gcap = A.gcap, gi = A.gcap * A.inv_gamma;
     const float b1 = A.b1, b2 = A.b2, alpha = A.alpha, ibc1 = A.inv_bc1, ibc2 = A.inv_bc2;
     const int max_neg = A.max_degree * ((int)std::ceil(2.0f * rcn) + 2) + 16;
     const float* xy = A.xy;
-#pragma omp parallel num_threads(A.threads) if (A.threads > 1 && n > 2048)
+    const int T = (int)std::min<i64>(A.threads, std::max<i64>(1, n / 1024));
+#pragma omp parallel num_threads(T) if (T > 1)
     {
-        std::vector<i32> jb(A.max_degree + 16), nb(max_neg);
-        std::vector<float> bx(std::max(A.max_degree + 16, max_neg)), by(bx.size());
-#pragma omp for schedule(dynamic, 512)
+        Buffers B(A.max_degree, max_neg);
+        float* __restrict rb = (float*)__builtin_assume_aligned(B.rb, 64);
+        float* __restrict bx = (float*)__builtin_assume_aligned(B.bx, 64);
+        float* __restrict by = (float*)__builtin_assume_aligned(B.by, 64);
+        i32* __restrict jb = (i32*)__builtin_assume_aligned(B.jb, 64);
+        i32* __restrict kb = (i32*)__builtin_assume_aligned(B.kb, 64);
+        i32* __restrict nb = (i32*)__builtin_assume_aligned(B.nb, 64);
+#pragma omp for schedule(dynamic, 256)
         for (i64 i = 0; i < n; ++i) {
             const float xi = xy[2 * i], yi = xy[2 * i + 1];
-            int na = 0, Q = 0;
+            // the edges firing this epoch, without branches
+            int na = 0;
             for (i64 e = A.ptr[i]; e < A.ptr[i + 1]; ++e) {
                 const float r = A.r[e];
                 const int k = fire_count(r, nf);
-                const int f = k > fire_count(r, nf - 1);
                 jb[na] = A.idx[e];
-                na += f;
-                if (f) Q += negatives_closed(r, r * rcn, nf, k);
+                rb[na] = r;
+                kb[na] = k;
+                na += k > fire_count(r, nf - 1);
             }
-            float fx = 0.0f, fy = 0.0f;
-            if (na) {
-                for (int t = 0; t < na; ++t) {
-                    const i32 j = jb[t];
-                    bx[t] = xi - xy[2 * j];
-                    by[t] = yi - xy[2 * j + 1];
+            int Q = 0;
+            {
+                for (int t = na; t < (na + VW - 1) / VW * VW; ++t) {  // harmless values in the block's spare lanes
+                    rb[t] = 1.0f;
+                    kb[t] = 1;
                 }
-                float sx = 0.0f, sy = 0.0f;
-#pragma omp simd reduction(+ : sx, sy)
-                for (int t = 0; t < na; ++t) {
-                    const float dx = bx[t], dy = by[t];
-                    const float s = dx * dx + dy * dy;
-                    const float ss = std::max(s, 1e-30f);
-                    const float sb = exp_(b * ln_(ss));
-                    float gc = m2ab * sb / (ss * (a * sb + 1.0f));
-                    gc = s > 0.0f ? gc : 0.0f;
-                    sx += gc * dx;
-                    sy += gc * dy;
+                alignas(64) int qv[VW] = {};
+                for (int t0 = 0; t0 < na; t0 += VW) {
+#pragma omp simd
+                    for (int l = 0; l < VW; ++l) {
+                        const int t = t0 + l;
+                        const float r = rb[t];
+                        qv[l] += (t < na) * negatives_closed(r, r * rcn, nf, kb[t]);  // a product: see the header
+                    }
                 }
-                fx = attr * sx;
-                fy = attr * sy;
+                for (int l = 0; l < VW; ++l) Q += qv[l];
+            }
+            if (Q > max_neg) Q = max_neg;  // cannot happen with the schedule's bound; guards the buffers
+            for (int t = 0; t < na; ++t) {
+                const i32 j = jb[t];
+                bx[t] = xi - xy[2 * j];
+                by[t] = yi - xy[2 * j + 1];
             }
             if (Q) {
-                if (Q > max_neg) Q = max_neg;  // cannot happen with the schedule's bound; guards the buffers
                 const u32 rs = row_salt(A.salt, i);
                 const u32 range = A.neg_range;
                 u32 base = 0;
@@ -151,30 +188,50 @@ void epoch(const EpochArgs& A) {
                     st = st < 0 ? 0 : (st > n - (i64)range ? n - (i64)range : st);
                     base = (u32)st;
                 }
-                for (int q = 0; q < Q; ++q) nb[q] = (i32)(base + below(neg_hash(rs, (u32)q), range));
+                for (int q0 = 0; q0 < Q; q0 += VW) {
+#pragma omp simd
+                    for (int l = 0; l < VW; ++l)
+                        nb[q0 + l] = (i32)(base + below(neg_hash(rs, (u32)(q0 + l)), range));
+                }
                 const float* src = A.neg_xy;
+                float* ox = bx + na;
+                float* oy = by + na;
                 for (int q = 0; q < Q; ++q) {
                     const i32 k = nb[q];
-                    bx[q] = xi - src[2 * k];
-                    by[q] = yi - src[2 * k + 1];
+                    ox[q] = xi - src[2 * k];
+                    oy[q] = yi - src[2 * k + 1];
                 }
-                float sx = 0.0f, sy = 0.0f;
-#pragma omp simd reduction(+ : sx, sy)
-                for (int q = 0; q < Q; ++q) {
-                    const float dx = bx[q], dy = by[q];
+            }
+            const int m = na + Q, mp = (m + VW - 1) / VW * VW;
+            for (int t = m; t < mp; ++t) bx[t] = by[t] = 0.0f;
+            // attraction (lanes below na) and repulsion in one vector loop:
+            //   attraction  -2ab s^(b-1) / (a s^b + 1)
+            //   repulsion   min(gamma, 16) tanh(u) / sqrt(s), u = g sqrt(s) / gamma, g = K / ((0.001 + s)(a s^b + 1))
+            alignas(64) float ax[VW] = {}, ay[VW] = {};
+            for (int t0 = 0; t0 < mp; t0 += VW) {
+#pragma omp simd
+                for (int l = 0; l < VW; ++l) {
+                    const int t = t0 + l;
+                    const float dx = bx[t], dy = by[t];
                     const float s = dx * dx + dy * dy;
                     const float ss = std::max(s, 1e-30f);
                     const float sb = exp_(b * ln_(ss));
-                    const float gc = K / ((0.001f + ss) * (a * sb + 1.0f));
-                    const float u2 = gc * gc * ss * ig * ig;
-                    // min(gamma, 16) tanh(u) / sqrt(s), u = gc sqrt(s) / gamma
-                    float f = u2 <= TANH_C2 ? gi * gc * tanh_over_u(u2) : gcap / std::sqrt(ss);
+                    const bool att = t < na;
+                    const float num = att ? att_k * sb : K;
+                    const float d1 = att ? ss : ss + 0.001f;
+                    const float g = num / (d1 * (a * sb + 1.0f));
+                    const float u2 = g * g * ss * ig * ig;
+                    const float rep = u2 <= TANH_C2 ? gi * g * tanh_over_u(u2) : gcap / std::sqrt(ss);
+                    float f = att ? g : rep;
                     f = s > 0.0f ? f : 0.0f;
-                    sx += f * dx;
-                    sy += f * dy;
+                    ax[l] += f * dx;
+                    ay[l] += f * dy;
                 }
-                fx += sx;
-                fy += sy;
+            }
+            float fx = 0.0f, fy = 0.0f;
+            for (int l = 0; l < VW; ++l) {
+                fx += ax[l];
+                fy += ay[l];
             }
             float* mv = A.mv + 4 * i;
             float nx = xi, ny = yi;
