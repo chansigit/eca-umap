@@ -208,6 +208,24 @@ def test_disconnected_components_and_duplicates():
     assert np.isfinite(Y).all()
 
 
+def test_a_group_on_an_axis_of_its_own_stays_near():
+    # 100 cells far out along an axis of their own, tied to one blob by a thin bridge: the PCA's second axis is that
+    # group against the rest, along which the rest is narrow. Scaling each anchor axis by itself, as umap-learn
+    # does, put the group 5 to 6 x r90 from the layout's median; one factor for both axes keeps it near 3
+    # (docs/experiments.md, "Groups thrown far from the rest").
+    rng = np.random.default_rng(0)
+    e = np.eye(10)
+    X = np.concatenate([
+        rng.normal(size=(1420, 10)),
+        rng.normal(size=(1420, 10)) + 12 * e[0],
+        rng.normal(size=(100, 10)) + 40 * e[1],
+        np.linspace(0, 1, 60)[:, None] * 40 * e[1] + 0.3 * rng.normal(size=(60, 10)),
+    ]).astype(np.float32)
+    Y = eca_umap.umap(X, graph=graph_of(X), num_threads=2).astype(np.float64)
+    r = np.linalg.norm(Y - np.median(Y, 0), axis=1)
+    assert r.max() / np.quantile(r, 0.9) < 4.0
+
+
 def test_rejects_bad_input():
     X, _ = blobs(200)
     G = graph_of(X)

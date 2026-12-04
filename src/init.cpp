@@ -88,11 +88,14 @@ std::vector<float> base_case(const Csr& G, const std::vector<float>& D, const Sa
     centre(res.data(), n);
     double sp[2];
     spreads(res.data(), n, sp);
-    for (int d = 0; d < 2; ++d) {
-        if (sp[d] == 0.0) sp[d] = 1.0;
-        const double k = scale / sp[d];
-        for (i64 i = 0; i < n; ++i) res[2 * i + d] = (float)((double)res[2 * i + d] * k);
-    }
+    for (double& s : sp)
+        if (s == 0.0) s = 1.0;
+    // One factor for both axes, from the geometric mean of the two 5-95 % ranges, as in the final rescale.
+    // umap-learn scales each axis by its own range: when a small group makes up a principal axis by itself, the
+    // rest is narrow along that axis and the group is blown up with it (lymph node: myeloid and mast cells 8 to
+    // 10 x r90 from the rest, against 3.4 in the PCA itself; docs/experiments.md).
+    const double k = scale / std::exp(0.5 * (std::log(sp[0]) + std::log(sp[1])));
+    for (i64 i = 0; i < 2 * n; ++i) res[i] = (float)((double)res[i] * k);
     return res;
 }
 

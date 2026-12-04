@@ -63,7 +63,8 @@ def fuzzy_graph(knn_indices, knn_dists, *, fix_self_nn=False, num_threads=1):
 
 
 def _anchor(data, seed):
-    """PCA coordinates of up to 16,384 sampled rows, each axis scaled to [0, 10]: they orient the layout.
+    """PCA coordinates of up to 16,384 sampled rows, scaled into [0, 10] with one factor for both axes, so they keep
+    the PCA's shape (umap-learn scales each axis by itself): they orient the layout and place the coarsest level.
 
     Exact PCA of the sample (umap-learn uses a randomized SVD); the sign of each axis puts its largest loading
     positive, as scikit-learn's PCA does.
@@ -86,10 +87,9 @@ def _anchor(data, seed):
     signs[signs == 0] = 1.0
     a = (x @ (v * signs)).astype(np.float32)
     a -= a.min(axis=0)
-    span = a.max(axis=0) - a.min(axis=0)
-    span[span == 0.0] = 1.0
-    a /= span
-    a *= 10.0
+    span = float(a.max())
+    if span > 0.0:
+        a *= np.float32(10.0 / span)
     return np.ascontiguousarray(a), sample
 
 

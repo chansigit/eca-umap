@@ -676,10 +676,138 @@ in units of the T–B distance.
 
 A group thrown out in pieces along a line, as on the lymph node, would come out as several islands or fragments.
 
+### Where in the initialization, and the fix
+
+**The coarsest level.** `levels.py` traces umap-learn's recursive initialization of the lymph node (seed 0) level
+by level. It records the layout before and after each coarse Adam run and after each expansion, all mapped back to
+the cells. The coarsest level has 479 parts and is placed straight from the PCA anchor. There the myeloid and mast
+cells are already at 10.8 × r90 (median). The first coarse Adam run (gamma 4) brings them in to 8.1 × r90, and
+the later levels keep them about there: 8.3 × r90 at the end.
+
+**Why the anchor puts them there** (`pca_axis_ratio.py`). The anchor and the coarsest level are both scaled one
+axis at a time:
+
+- the anchor: each axis to [0, 10];
+- the coarsest level: each axis to the same 5–95 % range.
+
+On the lymph node the PCA's second axis is the myeloid cells against all the others. Their centre lies 43.4 out
+along it, while all cells span only 7.6 on that axis (5–95 %), against 23.7 on the first axis. Giving both axes
+the same range stretches the second axis 3.1 times relative to the first, and the group goes out with it:
+
+| | PCA as it is | each axis scaled by itself |
+|---|---|---|
+| lymph: group's median distance / r90 | 3.4 | 9.9 |
+| lung_zoom: cluster 14's median distance / r90 | 3.0 | 5.7 |
+
+umap-learn's own final rescale of the initialization (`init_rescale="isotropic"`) already uses one factor, the
+geometric mean of the two ranges.
+
+**The fix**, two places, both one factor for both axes:
+
+- `eca_umap._anchor`: scale into [0, 10] by the larger of the two ranges;
+- `base_case` in src/init.cpp: the geometric mean of the two 5–95 % ranges, as in the final rescale.
+
+The same change patched into umap-learn (`isopatch.py`, `isoproto.py`, job 54665883) gives the same results as
+in eca-umap. The tables below are eca-umap's.
+
+**Regression test** `test_a_group_on_an_axis_of_its_own_stays_near` (synthetic data; the same case is in
+`synth_far.py`). Two blobs, plus 100 points 40 out along an axis of their own, tied to one blob by a thin bridge.
+The far blob sits at 4.9 to 6.1 × r90 before the fix and at 2.9 to 3.3 after (seeds 0 to 2). The test asserts a
+reach below 4: it fails before the fix and passes after. Suite: 21 passed.
+
+**How far the groups go now** (Rome, job 54666202, seeds 0 to 9; before = 48c1ccd, seeds 0 to 2):
+
+| data | reach before | reach after | far before | far after |
+|---|---|---|---|---|
+| lung_zoom | 7.61–7.66 | 3.47–3.74 | 4.6 % | 4.2 % |
+| pbmc_T | 1.74–1.85 | 1.54–1.74 | 0 | 0 |
+| lung_cross | 2.21–2.36 | 2.15–2.40 | 0 | 0 |
+| pbmc_cross | 1.76–1.85 | 2.14–2.62 | 0 | 0 |
+| lymph | 7.07–8.39 | 2.93–3.31 | 2.5 % | 0 to 1.6 % |
+
+**The groups now sit where the data has them.** Distance of a group's centre from a reference centre, in units of
+the distance between two big groups. Lymph: myeloid from T, in T–B distances (`centre_ratios_lymph.py`). lung_zoom:
+cluster 14 from the largest cluster, in units of the distance between the two largest (`centre_ratios_lung.py`).
+
+| | lymph: myeloid | lymph: mast | lung_zoom: cluster 14 |
+|---|---|---|---|
+| Harmony coordinates (the data) | 2.43 | 2.78 | 12.3 |
+| umap-learn, 0.5 layout | 1.01 | 1.26 | 3.1 |
+| umap-learn, new layout | 6.32 | 5.17 | 30.1 |
+| umap-learn's new layout, patched | 2.34 | 2.28 | 16.1 |
+| eca-umap after the fix (seeds 0 to 2 for lymph) | 2.19–2.28 | 2.11–2.38 | 16.9 |
+
+So the fix removes an exaggeration of about 2.5 times. It does not make these groups look near: they are far from
+the rest in the data too. On the lymph node the myeloid cells also still lie in a few pieces along a line, one
+piece per subtype at its own distance on the PCA's second axis.
+
+**Quality against umap-learn's new layout** (10 seeds each; `isocmp.py`). Each mean is tested against
+umap-learn's range over its 10 seeds:
+
+- knn and purity: inside the range on every dataset, except lymph's knn, which is above it (0.0477 against
+  0.0458 to 0.0473).
+- rho: inside on lung_zoom, lung_cross and pbmc_cross; above on pbmc_T (0.913 against at most 0.909); below on
+  lymph (0.503 against at least 0.505). pbmc_cross's rho rose from 0.435 (before the fix) to 0.546.
+- span and edge: outside on lung_zoom and lymph (lymph: span 19.8 against 16.9 to 19.5, edge 0.0196 against
+  0.0199 to 0.0230). These two describe the layout's shape, which changed on purpose there.
+
+Lymph with 30 seeds (`lymph30_iso.py`; seeds 10 to 29 in job 54666753), against umap-learn's 20 and eca-umap
+before the fix (30):
+
+| lymph, mean [min, max] | umap-learn 0.6, 20 seeds | eca-umap before, 30 seeds | eca-umap after, 30 seeds | p, after against umap-learn |
+|---|---|---|---|---|
+| knn | 0.0468 [0.0458, 0.0477] | 0.0472 [0.0462, 0.0481] | 0.0478 [0.0468, 0.0485] | < 0.001 |
+| purity | 0.848 [0.787, 0.868] | 0.852 [0.834, 0.872] | 0.852 [0.818, 0.864] | 0.69 |
+| rho | 0.526 [0.466, 0.567] | 0.518 [0.466, 0.562] | 0.492 [0.456, 0.528] | < 0.001 |
+| span | 17.58 [16.93, 19.53] | 17.53 [16.90, 18.32] | 19.86 [19.23, 21.83] | < 0.001 |
+| edge | 0.0222 [0.0199, 0.0233] | 0.0222 [0.0212, 0.0231] | 0.0196 [0.0178, 0.0203] | < 0.001 |
+
+**Where lymph's rho is lost** (`rhosplit.py`, seeds 0 to 2). The 351 pairs of the 27 Leiden clusters are split by
+each cluster's majority type, and rho is computed within each class:
+
+| rho | before the fix | after the fix |
+|---|---|---|
+| lymphoid–lymphoid pairs (253) | 0.27–0.37 | 0.26–0.34 |
+| lymphoid–myeloid pairs (92) | 0.56–0.59 | 0.59–0.60 |
+| all pairs | 0.50–0.56 | 0.46–0.52 |
+
+No class of pairs got worse; only the mix of the classes did. Another way to see it: how often is a
+lymphoid–myeloid pair longer than a lymphoid–lymphoid pair?
+
+- the data: 84 %;
+- umap-learn's new layout and eca-umap before the fix: 100 %;
+- after the fix: 97 %;
+- the 0.5 layout: 62 %.
+
+Thrown far, the myeloid clusters are about equally far from every lymphoid cluster, which suits a rank
+correlation. Back at their true distance, a 2D layout has them nearer some lymphoid clusters than others, and not
+always the ones the data says.
+
+**pbmc3k** (`fig_fixed.py`, `fig_review.py` → figs/umap-review.png in the run directory): the layout looks as
+before.
+
+**eca-rsi's UMAP steps on these layouts** (`downstream.py`, job 54668108; eca-rsi's code unchanged; seed 0).
+Islands are zoom-in's `umap_islands`. The fragment counts are standissect-lite's minor siblings on the pipeline's
+Leiden r1.0; msp uses its lowest resolution, and r1.0 stands in for it. Each cell gives islands / cells in
+minor-sibling fragments.
+
+| data | brisc (production) | eca-umap before | eca-umap after |
+|---|---|---|---|
+| lung_zoom | 4 / 5,865 | 3 / 5,063 | 3 / 5,354 |
+| pbmc_T | 1 / 14,972 | 2 / 21,900 | 2 / 20,508 |
+| lung_cross | 5 / 12,629 | 3 / 17,950 | 4 / 13,396 |
+| pbmc_cross | 5 / 23,952 | 5 / 14,690 | 6 / 21,135 |
+| lymph | 4 / 46,360 | 8 / 36,349 | 8 / 46,089 |
+
+- The fragments go up and down against brisc with no direction.
+- The islands change on the lymph node only, from 4 to 8. Its myeloid cells go from 92 % in one island (brisc) to
+  64 % + 11 % + 8 % noise (before the fix) and 68 % + 11 % + 4 % noise (after; `islands.py`).
+
 ## Open
 
-- **Groups thrown far from the rest** (section above). How to go on is the owner's decision; nothing is integrated
-  until then.
+- **Groups thrown far from the rest** (section above). The exaggeration is fixed on dev (not yet on main). Whether
+  the new layout's look, with groups at their true distance, suits eca-rsi is the owner's decision; nothing is
+  integrated until then.
 
 - **STLI.** Mostly gone with n1 (4.7e7 left on lymph at one thread). The rest is probably the last blocks of the
   force loop, loaded 8 at a time right after the scalar copies and the padding wrote them. p2 suggests that moving
