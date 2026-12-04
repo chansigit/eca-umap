@@ -1,0 +1,172 @@
+// eca-umap: the UMAP layout of umap-learn 0.6 (recursive initialization + Adam) on the CPU.
+//
+// Everything random is a hash of (seed, stream, counters), never a stream shared by threads, so a result depends
+// on the seed only, not on the number of threads.
+#pragma once
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace eu {
+
+using i32 = std::int32_t;
+using i64 = std::int64_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+
+// CSR with float32 weights and sorted rows: the fuzzy graph, the pruned graph, a coarse level's transition graph.
+struct Csr {
+    i64 n = 0;
+    std::vector<i64> ptr;
+    std::vector<i32> idx;
+    std::vector<float> w;
+    i64 nnz() const { return (i64)idx.size(); }
+};
+
+// CSR with float64 weights: a coarse level's summed weights S = R^T W R (diagonal kept).
+struct CsrD {
+    i64 n = 0;
+    std::vector<i64> ptr;
+    std::vector<i32> idx;
+    std::vector<double> w;
+};
+
+// ---------------------------------------------------------------- hashing
+inline u64 mix64(u64 z) {
+    z ^= z >> 30; z *= 0xbf58476d1ce4e5b9ULL;
+    z ^= z >> 27; z *= 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+inline u32 hash32(u32 x) {
+    x ^= x >> 16; x *= 0x7feb352dU;
+    x ^= x >> 15; x *= 0x846ca68bU;
+    return x ^ (x >> 16);
+}
+inline u32 below(u32 h, u32 range) { return (u32)(((u64)h * range) >> 32); }
+inline double unit01(u64 h) { return (double)(h >> 11) * 0x1.0p-53; }
+// The q-th negative sample of row `row` in an epoch: a hash of the epoch salt, the row and q.
+inline u32 row_salt(u32 epoch_salt, i64 row) { return hash32((u32)row * 0x85ebca6bU ^ epoch_salt); }
+inline u32 neg_hash(u32 rsalt, u32 q) { return hash32(rsalt + q * 0x9e3779b9U); }
+
+// ---------------------------------------------------------------- edge schedule
+// umap-learn advances two counters per edge. In closed form: an edge with r = w / w_max fires in epoch n >= 1 when
+// floor(n r) steps up (the k-th time, k = floor(n r)); a firing then draws T(n) - T(p) negatives, p being the
+// edge's previous firing epoch and T(m) = max(0, floor(m r c) - 1), c = negative_sample_rate / 1.5. The two differ
+// only where floating-point rounding lands on an integer.
+inline int fire_count(float r, int n) { return (int)((float)n * r); }
+inline int neg_total(float rc, int m) {
+    const int t = (int)((float)m * rc) - 1;
+    return t > 0 ? t : 0;
+}
+inline int negatives_closed(float r, float rc, int n, int k) {
+    int tp = 0;
+    if (k >= 2) {
+        int p = (int)std::ceil((float)(k - 1) / r);
+        if (fire_count(r, p) < k - 1) ++p;
+        else if (p > 1 && fire_count(r, p - 1) >= k - 1) --p;
+        tp = neg_total(rc, p);
+    }
+    return neg_total(rc, n) - tp;
+}
+
+// ---------------------------------------------------------------- optimizer
+struct LayoutParams {
+    double a = 1.577, b = 0.895, gamma = 1.0, alpha0 = 1.0;
+    int n_epochs = 200;
+    int nsr = 5;            // negative_sample_rate
+    i64 nsel = 200000;      // negative_selection_range
+    bool good_init = true;
+    bool adapt = true;      // negative-scale adaptation (negative_sample_scale_adaptation_samples > 0)
+    u64 seed = 0;           // seed of this optimization's stream
+    int threads = 1;
+    int kernel = 0;         // 0: optimized; 1: reference (line-by-line port of umap-learn's kernel, for tests)
+};
+// Adam layout of `xy` (n x 2, in place) on graph g (pruned, rows sorted).
+// ECA_UMAP_VERBOSE=1 prints phase times (wall and process CPU seconds) on stderr
+struct Clock {
+    double wall, cpu;
+};
+bool verbose();
+Clock clock_now();
+void report(const char* what, const Clock& since);
+
+void optimize_layout(const Csr& g, float* xy, const LayoutParams& p);
+
+// Alpha schedule of umap-learn's Adam optimizer.
+std::vector<double> alpha_schedule(int n_epochs, double alpha0, bool good_init);
+
+// Per-edge schedule over a whole optimization, for tests: how many times each edge fires and how many negatives
+// it draws, by umap-learn's counters (exact = true) or by the closed form the optimized kernel uses.
+void schedule_totals(const float* w, i64 nnz, int n_epochs, int nsr, bool counters, i32* fires, i32* negatives);
+
+// ---------------------------------------------------------------- recursive initialization
+struct InitParams {
+    double a = 1.577, b = 0.895;
+    u64 seed = 0;
+    int threads = 1;
+    int kernel = 0;
+};
+// Initial coordinates (n x 2). anchor: m x 2 coordinates of the sampled nodes `sample` (sorted; empty = all).
+std::vector<float> recursive_init(const Csr& g, const float* anchor, const std::vector<i64>& sample,
+                                  const InitParams& p);
+
+// One coarsening step, exposed for tests. L = summed weights of the level above (null at the top level).
+struct Coarse {
+    std::vector<i32> labels;
+    i64 parts = 0;
+    CsrD S;                  // summed weights between parts
+    Csr T;                   // transition graph of the parts (weights in (0, 1])
+    int iterations = 0;      // label-propagation iterations run
+    i64 propagated = 0;      // nodes labelled by propagation (hubs excluded)
+    i64 outliers = 0;        // nodes labelled afterwards from a labelled neighbour
+    i64 random = 0;          // nodes with no labelled node within reach, given a random part
+};
+Coarse coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed, int threads);
+void expand(const Csr& G, const i32* labels, const float* Y, double* out, int threads);
+void procrustes(const float* anchor, const float* xy, i64 m, float rot[4]);
+
+// ---------------------------------------------------------------- fuzzy graph
+// From a kNN table (n x k). fix_self: the table has no self column; each row gets itself first (distance 0).
+Csr fuzzy_graph(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self, int threads);
+
+// ---------------------------------------------------------------- whole layout
+struct UmapParams {
+    double a = 1.577, b = 0.895, gamma = 1.0, alpha0 = 1.0;
+    int n_epochs = 0;       // 0: 500 up to 10,000 nodes, else 200
+    int nsr = 5;
+    i64 nsel = 200000;
+    u64 seed = 0;
+    int threads = 1;
+    int kernel = 0;
+};
+// The layout of a symmetric fuzzy graph given as CSR (rows sorted, no duplicates). Writes n x 2 float32 to out;
+// nodes without any edge get NaN, as umap-learn's UMAP class does.
+void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* anchor, const i64* sample, i64 m,
+          const UmapParams& p, float* out);
+
+// ---------------------------------------------------------------- kernels (one build per CPU family)
+struct EpochArgs {
+    i64 n = 0;
+    const i64* ptr = nullptr;
+    const i32* idx = nullptr;
+    const float* r = nullptr;       // w / w_max per edge
+    const float* xy = nullptr;      // coordinates at the start of the epoch (n x 2)
+    float* xy_out = nullptr;        // coordinates after the epoch (n x 2)
+    float* mv = nullptr;            // Adam moments (n x 4: m0 m1 v0 v1)
+    const float* neg_xy = nullptr;  // where negatives are read: xy (uniform) or xy in projection order (window)
+    const i32* rank = nullptr;      // rank of each node in the projection order (window), else null
+    u32 neg_range = 0;              // window size (window) or n (uniform)
+    u32 salt = 0;                   // epoch salt for negatives
+    int epoch = 1;
+    float c_neg = 0;                // negative_sample_rate / 1.5
+    float a = 0, b = 0, attr_scale = 1, rep_k = 0, inv_gamma = 1, gcap = 1;
+    float alpha = 0, b1 = 0, b2 = 0, inv_bc1 = 1, inv_bc2 = 1;
+    int max_degree = 0;
+    int threads = 1;
+};
+using EpochFn = void (*)(const EpochArgs&);
+EpochFn epoch_kernel();             // chosen once from the CPU (or ECA_UMAP_ARCH)
+const char* epoch_kernel_name();
+
+}  // namespace eu

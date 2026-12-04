@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64", "wheel", "Cython>=3.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eca-umap"
+version = "0.1.0"
+description = "UMAP layouts after umap-learn 0.6 (recursive initialization + Adam), multithreaded C++ on the CPU"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "BSD-3-Clause"
+dependencies = ["numpy>=1.21", "scipy>=1.7"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["eca_umap"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["*.cpp"]

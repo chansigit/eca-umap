@@ -1,0 +1,143 @@
+// The fuzzy graph of a kNN table, as umap-learn's fuzzy_simplicial_set: per-row bandwidths by bisection
+// (smooth_knn_dist), membership strengths, then the fuzzy union A + A^T - A*A^T. The arithmetic is umap-learn
+// 0.5.12's (scanpy's), float32 where it is float32 there, so the graph can be compared bit for bit.
+#include "eca_umap.hpp"
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+
+namespace eu {
+
+Csr fuzzy_graph(i64 n, int k, const i64* ki, const float* kd, bool fix_self, int threads) {
+    const int K = k + (fix_self ? 1 : 0);  // columns, self first when fixed
+    auto col = [&](i64 i, int j) -> i64 { return fix_self ? (j == 0 ? i : ki[i * k + j - 1]) : ki[i * k + j]; };
+    auto dist = [&](i64 i, int j) -> float { return fix_self ? (j == 0 ? 0.0f : kd[i * k + j - 1]) : kd[i * k + j]; };
+    const double target = std::log2((double)K);
+
+    // np.mean(distances) of the whole table (float32 accumulation, as numba's sum); used only for rows whose
+    // distances are all zero
+    float total = 0.0f;
+    for (i64 i = 0; i < n; ++i)
+        for (int j = 0; j < K; ++j) total += dist(i, j);
+    const double mean_all = (double)total / (double)(n * K);
+
+    // directed memberships, one row of up to K entries per node
+    std::vector<i32> a_idx((size_t)n * K);
+    std::vector<float> a_w((size_t)n * K);
+    std::vector<int> a_len(n);
+#pragma omp parallel for schedule(dynamic, 1024) num_threads(threads) if (threads > 1)
+    for (i64 i = 0; i < n; ++i) {
+        float rho = 0.0f;
+        for (int j = 0; j < K; ++j) {
+            float d = dist(i, j);
+            if (d > 0.0f) { rho = d; break; }
+        }
+        // numba ignores the float32 `locals` inside umap-learn's prange loop: the bisection runs in float64
+        double lo = 0.0, hi = FLT_MAX, mid = 1.0;
+        for (int it = 0; it < 64; ++it) {
+            double psum = 0.0;
+            for (int j = 1; j < K; ++j) {
+                const float d = dist(i, j) - rho;
+                if (d > 0) psum += std::exp(-((double)d / mid));
+                else psum += 1.0;
+            }
+            if (std::fabs(psum - target) < 1e-5) break;
+            if (psum > target) {
+                hi = mid;
+                mid = (lo + hi) / 2.0;
+            } else {
+                lo = mid;
+                if (hi >= FLT_MAX) mid *= 2.0;
+                else mid = (lo + hi) / 2.0;
+            }
+        }
+        float sigma = (float)mid;
+        if (rho > 0.0f) {
+            float s = 0.0f;
+            for (int j = 0; j < K; ++j) s += dist(i, j);
+            double mean_row = (double)s / (double)K;
+            if ((double)sigma < 1e-3 * mean_row) sigma = (float)(1e-3 * mean_row);
+        } else if ((double)sigma < 1e-3 * mean_all) {
+            sigma = (float)(1e-3 * mean_all);
+        }
+        // memberships; self and missing (-1) entries give no edge
+        i32* ri = &a_idx[(size_t)i * K];
+        float* rw = &a_w[(size_t)i * K];
+        int len = 0;
+        for (int j = 0; j < K; ++j) {
+            i64 c = col(i, j);
+            if (c < 0 || c == i) continue;
+            float d = dist(i, j);
+            float v;
+            if (d - rho <= 0.0f || sigma == 0.0f) v = 1.0f;
+            else v = std::exp(-((d - rho) / sigma));
+            if (v == 0.0f) continue;
+            // insertion into the sorted row; a repeated neighbour is summed
+            int p = len;
+            while (p > 0 && ri[p - 1] > c) --p;
+            if (p > 0 && ri[p - 1] == c) { rw[p - 1] += v; continue; }
+            for (int q = len; q > p; --q) { ri[q] = ri[q - 1]; rw[q] = rw[q - 1]; }
+            ri[p] = (i32)c; rw[p] = v; ++len;
+        }
+        a_len[i] = len;
+    }
+
+    // transpose (rows come out sorted because they are filled in row order)
+    std::vector<i64> t_ptr(n + 1, 0);
+    for (i64 i = 0; i < n; ++i)
+        for (int t = 0; t < a_len[i]; ++t) ++t_ptr[a_idx[(size_t)i * K + t] + 1];
+    for (i64 i = 0; i < n; ++i) t_ptr[i + 1] += t_ptr[i];
+    std::vector<i32> t_idx(t_ptr[n]);
+    std::vector<float> t_w(t_ptr[n]);
+    {
+        std::vector<i64> pos(t_ptr.begin(), t_ptr.end() - 1);
+        for (i64 i = 0; i < n; ++i)
+            for (int t = 0; t < a_len[i]; ++t) {
+                i32 c = a_idx[(size_t)i * K + t];
+                t_idx[pos[c]] = (i32)i;
+                t_w[pos[c]++] = a_w[(size_t)i * K + t];
+            }
+    }
+
+    // fuzzy union, row by row: both present -> (l + r) - l*r in float32, else the one value
+    Csr g;
+    g.n = n;
+    g.ptr.assign(n + 1, 0);
+    for (i64 i = 0; i < n; ++i) {
+        const i32* ai = &a_idx[(size_t)i * K];
+        int x = 0, y = 0, c = 0, la = a_len[i];
+        i64 y0 = t_ptr[i], ly = t_ptr[i + 1] - y0;
+        while (x < la || y < ly) {
+            if (y >= ly || (x < la && ai[x] < t_idx[y0 + y])) ++x;
+            else if (x >= la || t_idx[y0 + y] < ai[x]) ++y;
+            else { ++x; ++y; }
+            ++c;
+        }
+        g.ptr[i + 1] = g.ptr[i] + c;
+    }
+    g.idx.resize(g.ptr[n]);
+    g.w.resize(g.ptr[n]);
+#pragma omp parallel for schedule(dynamic, 1024) num_threads(threads) if (threads > 1)
+    for (i64 i = 0; i < n; ++i) {
+        const i32* ai = &a_idx[(size_t)i * K];
+        const float* aw = &a_w[(size_t)i * K];
+        int x = 0, la = a_len[i];
+        i64 y = t_ptr[i], ly = t_ptr[i + 1], o = g.ptr[i];
+        while (x < la || y < ly) {
+            if (y >= ly || (x < la && ai[x] < t_idx[y])) { g.idx[o] = ai[x]; g.w[o++] = aw[x++]; }
+            else if (x >= la || t_idx[y] < ai[x]) { g.idx[o] = t_idx[y]; g.w[o++] = t_w[y++]; }
+            else {
+                float l = aw[x], r = t_w[y];
+                float s = l + r;
+                float p = l * r;
+                g.idx[o] = ai[x];
+                g.w[o++] = s - p;
+                ++x; ++y;
+            }
+        }
+    }
+    return g;
+}
+
+}  // namespace eu

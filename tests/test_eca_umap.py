@@ -1,0 +1,172 @@
+"""eca-umap's tests. Reference values from umap-learn 0.6 are stored in data/umap06.npz (bench/make_fixtures.py)."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import scipy.sparse as sp
+
+import eca_umap
+from eca_umap import _core
+
+F = np.load(Path(__file__).parent / "data" / "umap06.npz")
+
+
+def blobs(n, centres=3, dim=10, sep=8.0, seed=0):
+    rng = np.random.default_rng(seed)
+    c = rng.normal(scale=sep, size=(centres, dim))
+    lab = rng.integers(0, centres, n)
+    return (c[lab] + rng.normal(size=(n, dim))).astype(np.float32), lab
+
+
+def knn(X, k):
+    d = np.sqrt(np.maximum(((X[:, None, :] - X[None, :, :]) ** 2).sum(-1), 0))
+    idx = np.argsort(d, axis=1, kind="stable")[:, :k]
+    dist = np.take_along_axis(d, idx, 1)
+    idx[:, 0] = np.arange(X.shape[0])  # duplicates: the cell itself first
+    dist[:, 0] = 0.0
+    return idx.astype(np.int64), dist.astype(np.float32)
+
+
+def graph_of(X, k=15):
+    return eca_umap.fuzzy_graph(*knn(X, k), num_threads=2)
+
+
+def csr_parts(G):
+    G = sp.csr_matrix(G)
+    return np.asarray(G.indptr, np.int64), G.indices.astype(np.int32), G.data.astype(np.float32)
+
+
+def test_fuzzy_graph_matches_umap_learn():
+    G = eca_umap.fuzzy_graph(F["knn_idx"], F["knn_dist"], num_threads=3)
+    assert np.array_equal(G.indptr, F["G_ptr"])
+    assert np.array_equal(G.indices, F["G_idx"])
+    assert np.array_equal(G.data, F["G_w"])
+
+
+def test_fix_self_nn_prepends_the_cell():
+    G0 = eca_umap.fuzzy_graph(F["knn_idx"], F["knn_dist"])
+    G1 = eca_umap.fuzzy_graph(F["knn_idx"][:, 1:], F["knn_dist"][:, 1:], fix_self_nn=True)
+    assert np.array_equal(G0.indptr, G1.indptr) and np.array_equal(G0.indices, G1.indices)
+    assert np.array_equal(G0.data, G1.data)
+
+
+def test_coarsening_matches_umap_learn():
+    C = _core._coarsen(np.asarray(F["G_ptr"], np.int64), F["G_idx"].astype(np.int32), F["G_w"], None,
+                       int(F["parts"]), 1, 2)
+    assert np.array_equal(C["labels"], F["labels"])
+    for (p, i, w), key in ((C["S"], "S"), (C["T"], "T")):
+        assert np.array_equal(p, F[f"{key}_ptr"]) and np.array_equal(i, F[f"{key}_idx"])
+        assert np.array_equal(w, F[f"{key}_w"])
+
+
+def test_alpha_schedules_match_umap_learn():
+    keys = [k for k in F.files if k.startswith("alpha_")]
+    assert keys
+    for key in keys:
+        _, E, a0, good = key.split("_")
+        np.testing.assert_allclose(_core._alpha_schedule(int(E), float(a0), good == "1"), F[key], rtol=0, atol=1e-15)
+
+
+def test_closed_form_schedule_close_to_counters():
+    rng = np.random.default_rng(1)
+    w = np.concatenate([rng.random(20000), [1.0, 0.5, 1 / 3, 0.25, 0.2]]).astype(np.float32)
+    for E, nsr in ((200, 5), (500, 5), (98, 1)):
+        fc, gc = _core._schedule(w, E, nsr, True)
+        fx, gx = _core._schedule(w, E, nsr, False)
+        assert np.abs(fc - fx).max() <= 1 and np.mean(fc != fx) < 1e-3
+        assert np.abs(gc - gx).max() <= 4 and np.mean(gc != gx) < 1e-3
+        assert abs(int(gc.sum()) - int(gx.sum())) <= 5
+
+
+@pytest.mark.parametrize("nsel", [200_000, 500])
+def test_kernel_matches_the_port(nsel):
+    X, _ = blobs(3000)
+    ptr, idx, w = csr_parts(graph_of(X))
+    xy0 = (np.random.default_rng(0).normal(size=(3000, 2)) * 10).astype(np.float32)
+    a, b = eca_umap.find_ab_params(1.0, 0.5)
+    out = []
+    for kernel in (2, 0):  # the line-by-line port on the closed-form schedule; the optimized kernel
+        xy = xy0.copy()
+        _core._optimize(ptr, idx, w, xy, a, b, 9, 1.0, 1.0, 5, nsel, True, False, 3, 2, kernel)
+        out.append(xy)
+    assert np.abs(out[0] - out[1]).max() < 1e-3
+    assert np.abs(out[0] - xy0).max() > 0.01
+
+
+def test_threads_do_not_change_the_layout():
+    X, _ = blobs(3000)
+    G = graph_of(X)
+    ys = [eca_umap.umap(X, graph=G, seed=4, num_threads=t) for t in (1, 2, 3, 8)]
+    assert all(np.array_equal(ys[0], y) for y in ys[1:])
+    assert not np.array_equal(ys[0], eca_umap.umap(X, graph=G, seed=5, num_threads=2))
+
+
+def test_blobs_are_separated():
+    X, lab = blobs(3000, sep=10.0)
+    Y = eca_umap.umap(X, graph=graph_of(X), num_threads=2)
+    assert Y.shape == (3000, 2) and Y.dtype == np.float32 and np.isfinite(Y).all()
+    c = np.stack([Y[lab == k].mean(0) for k in range(3)])
+    spread = max(np.percentile(np.linalg.norm(Y[lab == k] - c[k], axis=1), 95) for k in range(3))
+    gaps = [np.linalg.norm(c[i] - c[j]) for i in range(3) for j in range(i + 1, 3)]
+    assert min(gaps) > 2 * spread
+
+
+def test_from_knn_table_equals_from_graph():
+    X, _ = blobs(1500)
+    idx, dist = knn(X, 15)
+    Y1 = eca_umap.umap(X, knn_indices=idx[:, 1:], knn_dists=dist[:, 1:], fix_self_nn=True, seed=2)
+    Y2 = eca_umap.umap(X, graph=eca_umap.fuzzy_graph(idx, dist), seed=2)
+    assert np.array_equal(Y1, Y2)
+
+
+def test_isolated_nodes_get_nan():
+    X, _ = blobs(2000)
+    G = graph_of(X).tolil()
+    G[0, :] = 0
+    G[:, 0] = 0
+    G = G.tocsr()
+    G.eliminate_zeros()
+    Y = eca_umap.umap(X, graph=G, num_threads=2)
+    assert np.isnan(Y[0]).all() and np.isfinite(Y[1:]).all()
+
+
+@pytest.mark.parametrize("n", [40, 1024, 1025, 2100])
+def test_sizes(n):
+    X, _ = blobs(n, dim=6)
+    Y = eca_umap.umap(X, graph=graph_of(X, k=min(15, n)), num_threads=2)
+    assert Y.shape == (n, 2) and np.isfinite(Y).all()
+
+
+def test_anchor_sampling(monkeypatch):
+    monkeypatch.setattr(eca_umap, "ANCHOR_SAMPLE", 500)
+    X, lab = blobs(2500, sep=10.0)
+    Y = eca_umap.umap(X, graph=graph_of(X), num_threads=2)
+    assert np.isfinite(Y).all()
+    c = np.stack([Y[lab == k].mean(0) for k in range(3)])
+    assert min(np.linalg.norm(c[i] - c[j]) for i in range(3) for j in range(i + 1, 3)) > 1.0
+
+
+def test_disconnected_components_and_duplicates():
+    X, lab = blobs(2000, centres=2, sep=50.0)
+    same = np.flatnonzero(lab == 0)[:41]
+    X[same] = X[same[0]]  # 41 identical cells
+    idx, dist = knn(X, 15)
+    assert (lab[idx] == lab[:, None]).all()  # no edge between the two blobs
+    Y = eca_umap.umap(X, knn_indices=idx, knn_dists=dist, num_threads=2)
+    assert np.isfinite(Y).all()
+
+
+def test_rejects_bad_input():
+    X, _ = blobs(200)
+    G = graph_of(X)
+    with pytest.raises(ValueError):
+        eca_umap.umap(X[:, :1], graph=G)
+    with pytest.raises(ValueError):
+        eca_umap.umap(X[:100], graph=G)
+    bad = G.copy()
+    bad.data[0] = -1.0
+    with pytest.raises(ValueError):
+        eca_umap.umap(X, graph=bad)
+    with pytest.raises(ValueError):
+        eca_umap.umap(X)
