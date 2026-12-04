@@ -59,7 +59,7 @@ void project(const float* xy, i64 n, double theta, Projection& P, int threads) {
     P.bucket.resize(n);
     float kmin = INFINITY, kmax = -INFINITY;
 #pragma omp parallel for schedule(static) reduction(min : kmin) reduction(max : kmax) num_threads(threads) \
-    if (threads > 1 && n > 32768)
+    if (threads > 1 && n > 4096)
     for (i64 i = 0; i < n; ++i) {
         const float k = xy[2 * i] * c + xy[2 * i + 1] * s;
         P.key[i] = k;
@@ -68,10 +68,11 @@ void project(const float* xy, i64 n, double theta, Projection& P, int threads) {
     }
     const i64 B = std::min<i64>(16384, std::max<i64>(16, n / 8));
     const float scale = kmax > kmin ? (float)B / (kmax - kmin) : 0.0f;
-    constexpr i64 CH = 32768;
+    // chunks of the counting sort; being a stable sort, its result does not depend on them
+    const i64 CH = std::min<i64>(32768, std::max<i64>(4096, (n + 2 * threads - 1) / (2 * threads)));
     const i64 nch = (n + CH - 1) / CH;
     P.counts.assign(nch * B, 0);
-#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && n > 32768)
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && n > 4096)
     for (i64 ch = 0; ch < nch; ++ch) {
         i64* cnt = &P.counts[ch * B];
         for (i64 i = ch * CH; i < std::min(n, (ch + 1) * CH); ++i) {
@@ -88,7 +89,7 @@ void project(const float* xy, i64 n, double theta, Projection& P, int threads) {
             P.counts[ch * B + b] = run;
             run += t;
         }
-#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && n > 32768)
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && n > 4096)
     for (i64 ch = 0; ch < nch; ++ch) {
         i64* off = &P.counts[ch * B];
         for (i64 i = ch * CH; i < std::min(n, (ch + 1) * CH); ++i) {

@@ -5,6 +5,8 @@
 // change the result): find the edges firing this epoch from the closed-form schedule, gather the partners and the
 // row's negatives into short buffers, compute the forces in vector loops (float32, polynomial log2/exp2, rational
 // tanh), then apply the lazy Adam step and write the node's new coordinates to the other buffer.
+#include <immintrin.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -83,6 +85,21 @@ constexpr int VW = 8;
 constexpr int VW = 4;
 #endif
 
+#if defined(__AVX2__)
+// For each 8-bit mask, the positions of its set bits, one per byte: the shuffle that packs a block's firing edges
+struct Compact {
+    u64 v[256];
+    constexpr Compact() : v() {
+        for (int m = 0; m < 256; ++m) {
+            int k = 0;
+            for (int b = 0; b < 8; ++b)
+                if (m >> b & 1) v[m] |= (u64)b << (8 * k++);
+        }
+    }
+};
+constexpr Compact COMPACT{};
+#endif
+
 // Per-thread buffers, 64-byte aligned.
 struct Buffers {
     float *rb, *bx, *by;
@@ -111,7 +128,14 @@ void epoch(const EpochArgs& A) {
     const float b1 = A.b1, b2 = A.b2, alpha = A.alpha, ibc1 = A.inv_bc1, ibc2 = A.inv_bc2;
     const int max_neg = A.max_degree * ((int)std::ceil(2.0f * rcn) + 2) + 16;
     const float* xy = A.xy;
-    const int T = (int)std::min<i64>(A.threads, std::max<i64>(1, n / 1024));
+    // a thread per 16,384 edges and at least 64 nodes (a coarse level of a few thousand nodes still has a lot of
+    // work per epoch), in chunks small enough to share the nodes out evenly
+    const int T = (int)std::min<i64>(A.threads, std::max<i64>(1, std::min<i64>(n / 64, A.ptr[n] / 16384)));
+    const int chunk = (int)std::min<i64>(256, std::max<i64>(16, n / (8 * (i64)T)));
+#if defined(__AVX2__)
+    const i64 nnz = A.ptr[n];
+    const __m256 nfv = _mm256_set1_ps((float)nf), nf1v = _mm256_set1_ps((float)(nf - 1));
+#endif
 #pragma omp parallel num_threads(T) if (T > 1)
     {
         Buffers B(A.max_degree, max_neg);
@@ -121,11 +145,35 @@ void epoch(const EpochArgs& A) {
         i32* __restrict jb = (i32*)__builtin_assume_aligned(B.jb, 64);
         i32* __restrict kb = (i32*)__builtin_assume_aligned(B.kb, 64);
         i32* __restrict nb = (i32*)__builtin_assume_aligned(B.nb, 64);
-#pragma omp for schedule(dynamic, 256)
+#pragma omp for schedule(dynamic, chunk)
         for (i64 i = 0; i < n; ++i) {
             const float xi = xy[2 * i], yi = xy[2 * i + 1];
             // the edges firing this epoch, without branches
             int na = 0;
+#if defined(__AVX2__)
+            // 8 edges at a time: the firing ones packed by a shuffle (the same float operations as fire_count)
+            for (i64 e = A.ptr[i], end = A.ptr[i + 1]; e < end; e += 8) {
+                const __m256i live = _mm256_cmpgt_epi32(_mm256_set1_epi32((int)(end - e)),
+                                                        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+                __m256 r;
+                __m256i j;
+                if (e + 8 <= nnz) {  // past the row's end but inside the arrays: read, then masked off
+                    r = _mm256_loadu_ps(A.r + e);
+                    j = _mm256_loadu_si256((const __m256i*)(A.idx + e));
+                } else {
+                    r = _mm256_maskload_ps(A.r + e, live);
+                    j = _mm256_maskload_epi32(A.idx + e, live);
+                }
+                const __m256i k = _mm256_cvttps_epi32(_mm256_mul_ps(nfv, r));
+                const __m256i fire = _mm256_and_si256(live, _mm256_cmpgt_epi32(k, _mm256_cvttps_epi32(_mm256_mul_ps(nf1v, r))));
+                const int m = _mm256_movemask_ps(_mm256_castsi256_ps(fire));
+                const __m256i perm = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)COMPACT.v[m]));
+                _mm256_storeu_si256((__m256i*)(jb + na), _mm256_permutevar8x32_epi32(j, perm));
+                _mm256_storeu_ps(rb + na, _mm256_permutevar8x32_ps(r, perm));
+                _mm256_storeu_si256((__m256i*)(kb + na), _mm256_permutevar8x32_epi32(k, perm));
+                na += __builtin_popcount((unsigned)m);
+            }
+#else
             for (i64 e = A.ptr[i]; e < A.ptr[i + 1]; ++e) {
                 const float r = A.r[e];
                 const int k = fire_count(r, nf);
@@ -134,6 +182,7 @@ void epoch(const EpochArgs& A) {
                 kb[na] = k;
                 na += k > fire_count(r, nf - 1);
             }
+#endif
             int Q = 0;
             {
                 for (int t = na; t < (na + VW - 1) / VW * VW; ++t) {  // harmless values in the block's spare lanes
