@@ -1,0 +1,279 @@
+# Performance experiments
+
+Every performance experiment made on eca-umap is recorded here, whether it was kept or rejected. Each entry gives
+the measurement and the reason it helped or did not. A rejected idea without its reason tends to be tried again, so
+add new experiments to this file as they happen.
+
+Numbers are wall-clock seconds on one CPU core unless a thread count is given. Use them to compare entries in the
+same table: different harnesses and different days give different absolute numbers (see "Pitfalls").
+
+## How we measure
+
+**Data.** These are graphs and Harmony coordinates from real eca-rsi runs. The graph is scanpy's connectivities,
+pruned at w_max / 200.
+
+| name | cells | edges after pruning | what it is |
+|---|---|---|---|
+| lung_zoom | 17,756 | 378,200 | a zoom-in lineage |
+| pbmc_T | 57,592 | | a zoom-in lineage (T cells), quality runs only |
+| lung_cross | 58,712 | | cross-sample, quality runs only |
+| pbmc_cross | 67,573 | 1,588,868 | cross-sample |
+| lymph | 122,695 | 2,784,218 | cross-sample, the main timing case |
+
+On lymph one run of 200 epochs makes 167M attractions and 553M repulsions. Per epoch that is 834k and 2.77M, about
+7 and 23 per cell. The mean of w / w_max is 0.30.
+
+**Harness.** `bench/dump_raw.py` writes a dataset as raw arrays. `bench/kbench.cpp` runs `eu::umap` on those
+arrays with no Python in the way and prints a checksum of the layout. It is built from the sources with the same
+flags as `setup.py`, and each kernel gets its own `-march`:
+
+```bash
+mkdir -p build/kb
+C="-O3 -std=c++17 -fopenmp -fno-math-errno -fno-trapping-math -g1 -Isrc"
+for s in graph init layout api dispatch; do
+  g++ $C -march=x86-64 -mtune=generic -ffp-contract=off -c src/$s.cpp -o build/kb/$s.o
+done
+g++ $C -march=x86-64 -c bench/kbench.cpp -o build/kb/kbench.o
+for k in "sse2 -march=x86-64 -mtune=generic" "avx2 -march=x86-64-v3 -mtune=generic" "znver2 -march=znver2" \
+         "avx512 -march=x86-64-v4 -mtune=generic" "skx -march=skylake-avx512" "znver4 -march=znver4"; do
+  set -- $k; n=$1; shift
+  printf '#define EU_NS k_%s\n#include "%s/src/kernel.cpp"\n' $n "$PWD" > build/kb/k_$n.cpp
+  g++ $C "$@" -ffp-contract=fast -c build/kb/k_$n.cpp -o build/kb/k_$n.o
+done
+g++ -fopenmp build/kb/*.o -o build/kb/kbench
+python bench/dump_raw.py lymph.npz raw/lymph                          # once per dataset (needs eca_umap built)
+ECA_UMAP_VERBOSE=1 taskset -c 3 build/kb/kbench raw/lymph 1 1         # one thread, pinned to one core
+```
+
+**Rules for a timing.**
+- Pin single-thread timings to one core (`taskset`). Interleave the builds being compared (A B A B), repeat each
+  build at least twice, and take the minimum.
+- Time multi-threaded runs on a node of their own: a batch job that asks for the CPU type by constraint, or a short
+  interactive allocation for a few threads. Never time them on a shared, busy node.
+- Equal checksums mean identical layouts. A speed change must keep the checksum, or explain why it changes.
+  Examples: different math, or a deliberately broken diagnostic build.
+- For the reasons behind a timing, count hardware events without multiplexing, at most 6 events per run:
+  `perf stat -x, -e cycles,instructions,rc3,r0224,r20ae,r40ae`, then a second run with the next six events. Also
+  run `perf annotate` by source line (`ECA_UMAP_LINES=1` builds line tables). Zen 2 raw events used here:
+
+| event | meaning |
+|---|---|
+| rc2 / rc3 | retired branches / mispredicted branches |
+| r0224 | store-to-load interlock (STLI): a load waited because store forwarding failed |
+| r20ae / r40ae | dispatch stalled: FP register file full / FP scheduler full |
+| r20af | dispatch stalled: reorder buffer full |
+| r02ae / r04ae | dispatch stalled: load queue / store queue full |
+| r01ae / r08ae | dispatch stalled: integer register file / integer scheduler full |
+| r0864 | L2 misses |
+| r0143 / r0243 / r0843 | data cache refills from L2 / from another cache / from DRAM |
+
+**Correctness gates for any kernel change.**
+- The test suite (`tests/`) passes with every kernel build: force one with `ECA_UMAP_ARCH=sse2|avx2|znver2|...`.
+- `bench/check_kernel.py`: the kernel is compared with the line-by-line port on the same schedule, from the same
+  state, over 1 to 32 epochs. They may differ only by float rounding.
+- `bench/check_threads.py`: 1, 2, 3, 8 and 16 threads give identical layouts, and another seed gives another layout.
+
+**Pitfalls we hit.**
+- On a busy shared node, the lung_zoom layout once took 35 s instead of 1.2 s, and 16 threads were slower than 1.
+  Those numbers were thrown away.
+- `setup.py` did not rebuild when only `kernel.cpp` changed, so a "new" kernel was timed with the old binary. Since
+  then the extension lists its headers and kernel as `depends`. Check the timestamp of the `.so` when a result looks
+  odd.
+- The Python harness (`bench/speed_one.py`) and kbench give different absolute times for the same kernel. One
+  example is lymph, 9.4 s against 8.5 s. Compare only within one harness and one session.
+
+## Where the time goes
+
+All rows here are the 19bb0fd kernel on lymph, one thread, on Rome (EPYC 7502).
+
+**Skip-one-part builds.** These are diagnostic builds of the kernel with one part disabled. Their layouts are
+wrong, so they serve only to find where the time goes. Build switch: `-DEXP=n`.
+
+| build | what it skips | layout |
+|---|---|---|
+| full kernel | nothing | 8.49 to 8.56 s |
+| x1 | partners and negatives replaced by nearby cells (i XOR 1..4): no random memory access | 8.34 to 8.42 s |
+| x2 | no force math: the loop only sums dx, dy | 4.38 to 4.40 s |
+| x3 | no repulsion at all (no negatives) | 4.47 s |
+
+- At this size, random memory access is not the bottleneck: x1 saves only 0.15 s of 8.5. The counters agree.
+  DRAM refills were 3.5M against 780M refills from L2 and L3, so the coordinates stay in the caches.
+- The force math is about half the time (x2).
+- The other half is the per-interaction bookkeeping: finding the firing edges, counting and hashing negatives,
+  copying coordinates into the buffers, and the Adam step.
+- Repulsion with its bookkeeping is about half the time (x3).
+
+**Counters.** These are from the kernel after the new math (m1, below), lymph, one thread:
+
+- 2.87e10 cycles and 4.47e10 instructions, 1.56 per cycle. That is about 1,170 cycles and 1,830 instructions per
+  cell per epoch.
+- Dispatch stalls:
+  - FP register file full: 4.4e9 cycles, 15 %.
+  - Reorder buffer full: 3.6e9 cycles, 13 %.
+  - FP scheduler full: 1.7e9 cycles, 6 %.
+- Mispredicted branches: 1.2e8, about 5 per cell per epoch. These are mostly loop exits: each row has its own
+  trip counts.
+- STLI: 9.1e7, about 4 per cell per epoch.
+
+**Model.** Each 8-lane block of the force loop is one long chain of dependent operations, well over 100 cycles on
+Zen 2:
+
+- the coordinate difference;
+- log2;
+- exp2;
+- a division;
+- tanh;
+- a second division.
+
+The out-of-order window holds only a few such blocks at once: the FP registers and the FP scheduler fill first. So
+the time per block is roughly (µops per block × chain latency) / window size. Two consequences:
+
+- A shorter chain helps directly. That is why the new math worked.
+- More independent work per iteration does not help, because the window is already full. That is why unrolling
+  failed.
+
+## Kept
+
+These are in order. Each row was measured against the row before it.
+
+| change | commit | measurement | why it works |
+|---|---|---|---|
+| First version: a line-by-line port of umap-learn 0.6, then the optimized kernel on the closed-form edge schedule (the 4 double counters per edge are not stored) | 6c5695f | lung_zoom layout 2.28 s | 32 bytes less per edge. Fewer loads per edge in the scan. |
+| Kernel v3: one vector loop per cell over whole blocks of 8 lanes. Attraction and repulsion share the loop. Buffers are 64-byte aligned and padded with zeros (a padded lane adds 0). | 19bb0fd | lung_zoom 2.28 → 1.37 s | Rows have a few dozen interactions. Fixed-width blocks do no scalar prologue or epilogue (compare v2 below). |
+| Negatives counted in a vector loop: the closed form without branches, masks as arithmetic | 19bb0fd | lung_zoom 1.37 → 1.25 s | The scalar count was 22 % of the profile. The branch-free form vectorizes. |
+| New math. s^b as exp2(b·log2 s): log2 is a minimax x·P6(x) on [√½, √2) with absolute error 4.0e-7; exp2 uses the 1.5·2^23 rounding trick and a degree-5 polynomial with relative error 2.9e-7. tanh(u)/u uses Eigen's rational function. All three polynomials are evaluated by Estrin's scheme. | 0834dd8 | lymph 8.5 → 7.6 s (Rome). Siena 7.2 → 6.1 s. | The chain of each block is about 100 cycles shorter. Estrin's scheme has depth about log2(degree) where Horner's has depth = degree. One log2 serves both powers. |
+| Firing edges found 8 at a time (AVX2): two float multiplies and truncations per 8 edges, then a byte-table shuffle (`vpermd`) packs the firing ones | 325a941 | lymph 7.62 → 7.16 s; initialization 0.96 → 0.80 s (the coarse levels use the same kernel) | Identical firing sets, so the checksum is unchanged. About 3 instructions per edge instead of about 12; a cell has 23 edges, of which 7 fire in an epoch. |
+| Thread rule: one thread per 16,384 edges and at least 64 cells per thread (was one per 1,024 cells). Dynamic chunks of n / (8T) cells, clamped to 16..256. The projection sort of the hard negatives runs in parallel from 4,096 cells. | 325a941 | lymph initialization on Rome, 8 threads, together with the scan above: 0.282 → 0.204 s (the scan alone, at one thread: 0.931 → 0.781 s) | Coarse levels have few cells but many edges each, so they deserve threads. Even chunks balance the uneven rows. |
+
+Overall (min of 2 runs, Slurm jobs):
+
+| CPU | data | threads | 19bb0fd | 325a941 |
+|---|---|---|---|---|
+| Rome 7502 | lymph | 1 | 9.29 s | 7.89 s |
+| Rome 7502 | lymph | 8 | 1.39 s | 1.13 s |
+| Rome 7502 | pbmc_cross | 8 | 0.80 s | 0.61 s |
+| Rome 7502 | lung_zoom | 8 | 0.21 s | 0.16 s |
+| Siena 8224P | lymph | 1 | 8.16 s | 6.40 s |
+| Siena 8224P | lymph | 4 | 2.35 s | 1.86 s |
+
+**Precision of the math.** Measured against float64 on 5 million random inputs per case:
+
+- s^b: relative error at most 6.5e-6 for b = 1.33. The old Cephes ln/exp code gave 6.4e-6. In both, the error is
+  float32 rounding of b·log2(s), not the polynomials.
+- tanh(u)/u: relative error 2.9e-7.
+- Degrees were chosen as the lowest that keep the error near 1e-6:
+  - log2: x·P5 gives 2.2e-6, x·P6 gives 4.0e-7.
+  - exp2: degree 4 gives 2.7e-6, degree 5 gives 2.9e-7.
+
+## Rejected
+
+| experiment | measurement | why it failed |
+|---|---|---|
+| v2: the compiler vectorizes the scalar loops itself (`omp simd` on loops with run-time trip counts) | lung_zoom 4.93 s against 2.28 s scalar | Rows have a few dozen interactions, so most of the time went to the scalar prologue and epilogue around a short vector body. The profile was all scalar FMAs. |
+| Partner coordinates copied as 8-byte (x, y) pairs into one interleaved buffer (Python harness) | lung_zoom 1.48 s against 1.24 s | Probably the stride-2 loads: the compiler deinterleaves the pairs with shuffles inside the force loop, which costs more than the second copy saves. Not confirmed with counters. |
+| Prefetch of the next row's negatives (software prefetch; Python harness) | lung_zoom 1.29 s against 1.24 s; lymph 10.07 s against 9.37 s | The coordinates are already in L2 and L3 (see x1). The prefetches only add address arithmetic. The plan had listed this; it was measured and dropped. |
+| v4: the same kernel written with explicit GCC vector types (Python harness) | lung_zoom 1.31 s against 1.24 s; lymph 9.50 s against 9.37 s | No gain: the compiler already produced the same vector code from v3's `omp simd` blocks. v5 to v7 were built on it. |
+| v5: AVX2 gather instructions (`vgatherdps`) load partners and negatives straight into vectors | lymph 10.24 to 10.55 s against 8.55 to 8.66 s | Zen 2 runs a gather as microcode, many µops at low throughput. The plan expected this, and it was measured. Skylake with the Downfall microcode fix is reported to be slow too; not measured here. |
+| Force loop unrolled by 2 or 3 blocks (u2, u3; build switch `-DUNR=n`) | lymph 9.42 to 9.65 s and 9.87 to 9.97 s against 8.45 to 8.80 s | The window is already full (see the model). More blocks per iteration most likely only add register pressure: AVX2 has 16 vector registers. |
+| v6: separate attraction and repulsion loops, with the rare capped repulsion (a negative closer than about 0.3) moved off the main path | lymph 8.34 s against 7.62 s (both with the new math) | The extra buffer copies cost more than the work saved: STLI 2.1e8 against 9.1e7, and store-queue stalls 8.3e8 against 5.6e7. |
+| v7: fused loops. Each (x, y) pair is loaded straight into vector registers (`vmovq`/`vmovhps`), with no buffer copies. | lymph 8.73 to 8.78 s against 7.53 to 7.61 s | 11 % fewer instructions and almost no STLI (2.1e7), but FP scheduler stalls were 5 times higher: 9.2e9 cycles against 1.7e9. On Zen 2 a load into a vector register holds an FP scheduler entry until its data arrives. With about 30 random loads per cell, the scheduler fills and the math waits. |
+| 16 lanes on Zen 4: AVX-512, 16-wide blocks (`-mprefer-vector-width=512`) | Siena, lymph 6.68 s against 6.40 s; pbmc_cross 3.60 against 3.37 s; lung_zoom 0.88 against 0.86 s | Zen 4 executes 512-bit operations as two 256-bit halves, so there is no extra throughput. Longer blocks also mean more padding per short row. The 512-bit width might pay on Skylake-SP or Sapphire Rapids (not measured). |
+
+The perf counters of m1, v6 and v7 (lymph, one thread, Rome):
+
+| | m1 (kept) | v6 | v7 |
+|---|---|---|---|
+| cycles | 2.87e10 | 3.05e10 | 3.19e10 |
+| instructions | 4.47e10 | 4.56e10 | 3.98e10 |
+| mispredicted branches | 1.18e8 | 1.20e8 | 7.2e7 |
+| STLI | 9.1e7 | 2.07e8 | 2.1e7 |
+| FP register file full | 4.43e9 | 2.65e9 | 2.40e9 |
+| FP scheduler full | 1.73e9 | 2.69e9 | 9.23e9 |
+| reorder buffer full | 3.64e9 | 4.06e9 | 3.48e9 |
+| store queue full | 5.6e7 | 8.34e8 | 8.97e8 |
+
+## Considered but not tried
+
+| idea | why not |
+|---|---|
+| Tabulate the force as a function of the squared distance, instead of computing polynomials | Each lane would need 3 or 4 table loads. Gathers are slow on Zen 2 (v5), and FP-side loads fill the scheduler (v7). |
+| Compute the attraction once per symmetric pair | One thread would have to write the other cell's gradient, which is owned by another thread: atomics or a second pass. |
+| Number the cells in the coarsening order (locality) | It only helps the partner loads, and x1 shows that all random access together costs 0.15 s of 8.5 at 122k cells. |
+| Lower-degree polynomials, about 1e-4 error | The plan promises errors of order 1e-6. Not measured. Needs the owner's approval before it is tried. |
+| Edge weights in half precision | The plan says "test, then decide". Not tested yet: the weights are read only by the scan, and memory is not the bottleneck at these sizes. |
+
+## Agreement with umap-learn 0.6
+
+These checks were made while porting. Each change above has to keep them.
+
+- **Fuzzy graph**: bit-identical to umap-learn 0.5.12 and 0.6.0 on lung_zoom and lymph, with both settings of
+  fix_self_nn. Getting there took one fix: numba runs the σ bisection of smooth_knn_dist in float64. A float32
+  bisection made 31 of the first 2,000 rows differ in the last bits. Computing exp in float64 and rounding the
+  result to float32 did not fix it.
+- **Coarsening**:
+  - On lung_zoom every level is identical, up to the numbering of the parts.
+  - On lymph, levels 2 to 4 are identical up to numbering. Level 1 has the same hub set, but a tie in degree at the
+    boundary of the hub list is broken differently, and 559 labels differ.
+  - Why the tie breaks differently: scipy sums each row's weights in another order, so 64,897 of 122,695 float32
+    degrees differ in the last bit.
+  - umap-learn's propagation, given our hub numbering, gives exactly our labels, so the propagation itself is exact.
+- **Learning-rate schedules**: within 2.8e-17. **Expansion**: within 9.5e-9. **Procrustes rotation**: within 6e-8.
+- **Closed-form edge schedule** against the counters, on 200,006 edges:
+  - 200 epochs: firings differ on 1 edge, by 1; negatives on 6 edges, by at most 3. Total firings 19,771,424
+    against 19,771,425.
+  - 500 epochs: firings are identical; negatives differ on 6 edges.
+- **Kernel against the port** on the same schedule:
+  - after 32 epochs, at most 1.7e-5 on a layout 41.6 wide; median 0.
+  - Against the port with per-edge counters, the difference grows to 2.0 after 32 epochs. The two schedules differ
+    on a few edges and the layout's dynamics amplify that, so this comparison cannot check the arithmetic.
+
+## Quality and speed against umap-learn 0.6 and brisc
+
+**Quality.** Same graph and parameters (min_dist 0.5), 5 seeds each, Rome, kernel of 19bb0fd. The test is whether
+eca-umap's mean falls inside umap-learn's own range over its 5 seeds. The metrics:
+
+- knn: share of the 15 nearest neighbours kept in 2D;
+- purity: Leiden purity of 2D neighbourhoods (the pipeline's msp_leiden_r1.0);
+- rho: Spearman correlation of distances between cluster centres;
+- span: the 5–95 % span of the layout;
+- edge: weighted median edge length.
+
+| data | knn | purity | rho | span | edge |
+|---|---|---|---|---|---|
+| lung_zoom | in | in | in | in | in |
+| pbmc_T | in | in | in | in | in |
+| lung_cross | in | in | in | in | in |
+| pbmc_cross | in | in | in | in | in |
+| lymph | in | above (eca 0.856, umap-learn 0.791 to 0.855) | below (eca mean 0.503, umap-learn 0.506 to 0.548) | in | in |
+
+brisc (umap-learn 0.5's algorithm) has a lower rho on every dataset: 0.19 on lymph, against 0.52 for umap-learn
+0.6.
+
+**Speed and memory.** Same job, one process per run.
+
+| data | eca-umap 1 thread | eca-umap 16 threads | umap-learn 0.6, 1 thread | umap-learn 0.6, 16 threads | brisc (single-threaded) |
+|---|---|---|---|---|---|
+| lung_zoom | 1.33 s | 0.27 s | 8.39 s | 1.01 s | 5.03 s |
+| pbmc_cross | 5.55 s | 0.61 s | 40.3 s | 3.98 s | 20.5 s |
+| lymph | 10.07 s | 0.98 s | 73.6 s | 7.10 s | 37.5 s |
+
+On lymph, peak memory above the Python process was about 90 MB for eca-umap, about 270 MB for brisc and about
+370 MB for umap-learn.
+
+## Open
+
+- **16 threads on one Rome node** (a 16-CPU allocation, CPUs 0-12 and 29-31):
+  - The times jumped around for all three builds. pbmc_cross took 0.96 to 10.2 s, and even the degree sums and hub
+    selection, which are trivially parallel, were 3 times slower than at 8 threads.
+  - CPU time was 12 to 15 times the wall time.
+  - On another Rome node, 16 threads scaled normally (lymph 0.98 s).
+  - Suspect: unbound OpenMP threads migrating or stacking on a core while the others spin at the barriers.
+  - Being tested: `OMP_PROC_BIND=close`, `OMP_PLACES=cores` against unbound threads.
+- **STLI between the copy phase and the force loop.** Scalar stores into the buffers are followed at once by vector
+  loads of the same buffers. Preparing row i+1 before computing row i (two buffer sets) would let the stores retire
+  first.
+- **Serial parts of the initialization.** At 8 threads on lymph the initialization is 0.20 s of 1.13. In it:
+  - label propagation updates serially (level 2 runs 62 iterations);
+  - `summed()` makes two passes;
+  - `transition()` binary-searches.
+- **Skylake-SP**: not measured yet.
