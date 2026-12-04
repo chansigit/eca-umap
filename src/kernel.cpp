@@ -3,7 +3,7 @@
 //
 // Per node, against the coordinates of the epoch's start (so the order of nodes and the number of threads do not
 // change the result): find the edges firing this epoch from the closed-form schedule, gather the partners and the
-// row's negatives into short buffers, compute the forces in vector loops (float32, polynomial log/exp, rational
+// row's negatives into short buffers, compute the forces in vector loops (float32, polynomial log2/exp2, rational
 // tanh), then apply the lazy Adam step and write the node's new coordinates to the other buffer.
 #include <algorithm>
 #include <cmath>
@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "eca_umap.hpp"
+
 
 #ifndef EU_NS
 #define EU_NS k_native
@@ -32,64 +33,41 @@ inline i32 as_i(float f) {
     return x;
 }
 
-// natural logarithm of a positive normal float (Cephes logf, about 1 ulp)
-inline float ln_(float x) {
-    const i32 bits = as_i(x);
-    i32 e = ((bits >> 23) & 0xff) - 126;
-    const float m = as_f((bits & 0x007fffff) | 0x3f000000);  // [0.5, 1)
-    const bool lo = m < 0.70710678118654752f;
-    e = lo ? e - 1 : e;
-    const float t = lo ? (m + m) - 1.0f : m - 1.0f;
-    const float z = t * t;
-    float y = 7.0376836292E-2f;
-    y = y * t - 1.1514610310E-1f;
-    y = y * t + 1.1676998740E-1f;
-    y = y * t - 1.2420140846E-1f;
-    y = y * t + 1.4249322787E-1f;
-    y = y * t - 1.6668057665E-1f;
-    y = y * t + 2.0000714765E-1f;
-    y = y * t - 2.4999993993E-1f;
-    y = y * t + 3.3333331174E-1f;
-    y = y * t * z;
-    const float fe = (float)e;
-    y += -2.12194440e-4f * fe;
-    y += -0.5f * z;
-    return t + y + 0.693359375f * fe;
+// log2 of a positive normal float: s = 2^e m, m in [sqrt(1/2), sqrt(2)), log2(m) = x P(x) with x = m - 1, P a
+// minimax polynomial evaluated by Estrin's scheme (short dependency chains); absolute error 4e-7
+inline float log2_(float s) {
+    const u32 bits = (u32)as_i(s);
+    const i32 e = (i32)(bits - 0x3f3504f3u) >> 23;  // 0x3f3504f3 = sqrt(1/2)
+    const float x = as_f((i32)(bits - ((u32)e << 23))) - 1.0f;
+    const float x2 = x * x, x4 = x2 * x2;
+    const float p = (1.442699671e+00f + -7.213758826e-01f * x) + (4.804650247e-01f + -3.589618802e-01f * x) * x2 +
+                    ((2.972629070e-01f + -2.726975381e-01f * x) + 1.706328839e-01f * x2) * x4;
+    return (float)e + x * p;
 }
 
-// exp (Cephes expf, about 1 ulp), argument clamped to [-87, 88]
-inline float exp_(float x) {
-    x = std::min(std::max(x, -87.0f), 88.0f);
-    const float fx = x * 1.44269504088896341f;
-    const i32 ni = (i32)(fx + (fx >= 0.0f ? 0.5f : -0.5f));
-    const float n = (float)ni;
-    x = x - n * 0.693359375f;
-    x = x - n * -2.12194440e-4f;
-    const float z = x * x;
-    float y = 1.9875691500E-4f;
-    y = y * x + 1.3981999507E-3f;
-    y = y * x + 8.3334519073E-3f;
-    y = y * x + 4.1665795894E-2f;
-    y = y * x + 1.6666665459E-1f;
-    y = y * x + 5.0000001201E-1f;
-    y = y * z + x + 1.0f;
-    return y * as_f((ni + 127) << 23);
+// 2^y, y clamped to [-125, 126]: y = n + f with f in [-1/2, 1/2] (n by the 1.5 * 2^23 rounding trick), 2^f a
+// minimax polynomial (Estrin); relative error 3e-7
+inline float exp2_(float y) {
+    y = std::min(std::max(y, -125.0f), 126.0f);
+    const float t = y + 12582912.0f;
+    const float f = y - (t - 12582912.0f);
+    const i32 n = as_i(t) - 0x4b400000;
+    const float f2 = f * f, f4 = f2 * f2;
+    const float q = (1.000000119e+00f + 6.931469440e-01f * f) + (2.402212024e-01f + 5.550713465e-02f * f) * f2 +
+                    (9.675515816e-03f + 1.327637699e-03f * f) * f4;
+    return as_f((i32)((u32)as_i(q) + ((u32)n << 23)));
 }
 
-// tanh(u) / u as a function of u^2 for u <= TANH_C (Eigen's rational float tanh, a few ulp)
+// tanh(u) / u as a function of u^2 for u <= TANH_C: Eigen's rational float tanh, evaluated by Estrin's scheme; relative
+// error 3e-7
 constexpr float TANH_C2 = 7.90531110763549805f * 7.90531110763549805f;
 inline float tanh_over_u(float u2) {
-    float p = -2.76076847742355e-16f;
-    p = p * u2 + 2.00018790482477e-13f;
-    p = p * u2 - 8.60467152213735e-11f;
-    p = p * u2 + 5.12229709037114e-08f;
-    p = p * u2 + 1.48572235717979e-05f;
-    p = p * u2 + 6.37261928875436e-04f;
-    p = p * u2 + 4.89352455891786e-03f;
-    float q = 1.19825839466702e-06f;
-    q = q * u2 + 1.18534705686654e-04f;
-    q = q * u2 + 2.26843463243900e-03f;
-    q = q * u2 + 4.89352518554385e-03f;
+    const float x2 = u2 * u2, x4 = x2 * x2;
+    const float p = (4.89352455891786e-03f + 6.37261928875436e-04f * u2) +
+                    (1.48572235717979e-05f + 5.12229709037114e-08f * u2) * x2 +
+                    ((-8.60467152213735e-11f + 2.00018790482477e-13f * u2) + -2.76076847742355e-16f * x2) * x4;
+    const float q = (4.89352518554385e-03f + 2.26843463243900e-03f * u2) +
+                    (1.18534705686654e-04f + 1.19825839466702e-06f * u2) * x2;
     return p / q;
 }
 
@@ -215,7 +193,7 @@ void epoch(const EpochArgs& A) {
                     const float dx = bx[t], dy = by[t];
                     const float s = dx * dx + dy * dy;
                     const float ss = std::max(s, 1e-30f);
-                    const float sb = exp_(b * ln_(ss));
+                    const float sb = exp2_(b * log2_(ss));
                     const bool att = t < na;
                     const float num = att ? att_k * sb : K;
                     const float d1 = att ? ss : ss + 0.001f;
