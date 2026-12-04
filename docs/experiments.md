@@ -238,7 +238,9 @@ STLI 1.67e8 → 4.7e7.
 | Compute the attraction once per symmetric pair | One thread would have to write the other cell's gradient, which is owned by another thread: atomics or a second pass. |
 | Number the cells in the coarsening order (locality) | It only helps the partner loads, and x1 shows that all random access together costs 0.15 s of 8.5 at 122k cells. |
 | Lower-degree polynomials, about 1e-4 error | The plan promises errors of order 1e-6. Not measured. Needs the owner's approval before it is tried. |
-| Edge weights in half precision | The plan says "test, then decide". Not tested yet: the weights are read only by the scan, and memory is not the bottleneck at these sizes. |
+| Edge weights in half precision | The plan says "test, then decide". Decided without a test: the weights (as r = w / w_max) are read only by the scan, in order, which the hardware prefetches, and the kernel is limited by the force math (see the model above), not by memory. And r in half precision (11-bit mantissa) would move the epochs in which edges fire, against up to 500 epochs: a change of results, not only of rounding. |
+| Hub selection in parallel (the `nth_element` and the sort of the parts in `coarsen`) | Serial, but small: a guess of 2 to 3 ms of level 1's 41 ms at 16 threads on lymph (not measured), under 0.5 % of a run. |
+| AVX-512's `vgetexpps`/`vgetmantps` and `vscalefps` for log2 and exp2 on Zen 4 and Skylake-SP | They would replace only the bit manipulation around the polynomials, a few cycles of a chain of about 150; and the force loop would have to be written with intrinsics. |
 
 ## Threads and NUMA nodes
 
