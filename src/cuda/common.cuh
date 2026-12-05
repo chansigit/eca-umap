@@ -15,26 +15,61 @@ void check(cudaError_t e, const char* what) {
 }
 #define CK(x) check((x), #x)
 
+// Device memory comes from one stream-ordered pool of ours (cudaMallocFromPoolAsync on the legacy stream, where
+// every kernel runs): a free returns the block to the pool without the device-wide synchronization cudaFree does,
+// and the next allocation of the same call reuses it. umap() runs 20 to 40 allocate-free pairs per level; each
+// cudaFree stopped the host until the device was idle. The entry points release the pool's memory when they
+// return (TrimPool), so nothing stays held between calls.
+inline cudaMemPool_t pool() {  // one per device (the current one)
+    static cudaMemPool_t P[64] = {};
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= 64) throw std::runtime_error("eca-umap CUDA: device number above 63");
+    if (!P[dev]) {
+        cudaMemPoolProps props = {};
+        props.allocType = cudaMemAllocationTypePinned;
+        props.handleTypes = cudaMemHandleTypeNone;
+        props.location.type = cudaMemLocationTypeDevice;
+        props.location.id = dev;
+        cudaMemPool_t q;
+        CK(cudaMemPoolCreate(&q, &props));
+        unsigned long long keep = ~0ULL;  // keep freed blocks until TrimPool
+        CK(cudaMemPoolSetAttribute(q, cudaMemPoolAttrReleaseThreshold, &keep));
+        P[dev] = q;
+    }
+    return P[dev];
+}
+// First local of every entry point: its destructor runs after every other local's, and gives the pool's memory back
+struct TrimPool {
+    ~TrimPool() {
+        try {
+            cudaStreamSynchronize(0);
+            cudaMemPoolTrimTo(pool(), 0);
+        } catch (...) {  // a destructor may run during an exception: never throw from it
+        }
+    }
+};
+
 template <class T>
 struct Dev {
     T* p = nullptr;
     size_t n = 0;
     Dev() = default;
     explicit Dev(size_t n_) : n(n_) {
-        if (n) CK(cudaMalloc(&p, n * sizeof(T)));
+        if (n) CK(cudaMallocFromPoolAsync((void**)&p, n * sizeof(T), pool(), 0));
     }
     Dev(const T* h, size_t n_) : Dev(n_) {
         if (n) CK(cudaMemcpy(p, h, n * sizeof(T), cudaMemcpyHostToDevice));
     }
     ~Dev() {
-        if (p) cudaFree(p);
+        if (p) cudaFreeAsync(p, 0);
     }
     Dev(const Dev&) = delete;
     Dev& operator=(const Dev&) = delete;
     Dev(Dev&& o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
     Dev& operator=(Dev&& o) noexcept {
         if (this != &o) {
-            if (p) cudaFree(p);
+            if (p) cudaFreeAsync(p, 0);
             p = o.p; n = o.n; o.p = nullptr; o.n = 0;
         }
         return *this;

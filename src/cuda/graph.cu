@@ -198,6 +198,7 @@ DevCsr gpu_fuzzy_graph_dev(i64 n, int k, const i64* ki, const float* kd, bool fi
 }
 
 Csr gpu_fuzzy_graph(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self) {
+    TrimPool trim;
     Dev<i64> ki(knn_idx, (size_t)n * k);
     Dev<float> kd(knn_dist, (size_t)n * k);
     DevCsr d = gpu_fuzzy_graph_dev(n, k, ki.p, kd.p, fix_self);

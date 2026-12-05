@@ -51,6 +51,7 @@ struct Args {
     float c_neg, a, b, att_k, k0, ig, igg, gi, gcap, b1, b2;
     u32 neg_range;
     i64 heavy_cut;             // rows with more entries go to epoch_heavy_kernel
+    int* q;                    // per node: its negatives this epoch, written for the next by the epoch before
 };
 
 // G lanes per node (G = 8, 16 or 32: a group within a warp). The lanes first read the row's firing ratios G at a
@@ -127,15 +128,24 @@ __global__ void __launch_bounds__(TPB) epoch_warp_kernel(Args A, int ep, const f
     const float K = A.scale ? (float)(*A.scale) * A.k0 : A.k0;
     const float nf = (float)ep, nf1 = (float)(ep - 1), rcn = A.c_neg;
     const float a = A.a, b = A.b;
-    // 1. the node's negatives this epoch: from the firing ratios alone (one coalesced read of the row)
-    int Q = 0;
-    for (i64 e = e0 + lane; e < e1; e += G) {
-        const float r = __ldg(A.er + e).y;
-        const int k = (int)(nf * r);
-        if (k > (int)(nf1 * r)) Q += negatives_closed(r, r * rcn, ep, k);
-    }
+    // 1. the node's negatives this epoch: counted by the epoch before (A.q), in epoch 1 from the firing ratios
+    // (one coalesced read of the row). The count needs nothing but the row, so the epoch before takes it on its
+    // pass over the row, and the node's first load is no longer a round trip that everything else waits on.
+    int Q;
+    if (ep > 1) {
+        Q = valid && mine ? A.q[i] : 0;
+    } else {
+        Q = 0;
+        for (i64 e = e0 + lane; e < e1; e += G) {
+            const float r = __ldg(A.er + e).y;
+            const int k = (int)(nf * r);
+            if (k > (int)(nf1 * r)) Q += negatives_closed(r, r * rcn, ep, k);
+        }
 #pragma unroll
-    for (int o = G / 2; o; o >>= 1) Q += __shfl_xor_sync(0xffffffffu, Q, o, G);
+        for (int o = G / 2; o; o >>= 1) Q += __shfl_xor_sync(0xffffffffu, Q, o, G);
+    }
+    const float nf2 = (float)(ep + 1);
+    int Qn = 0;  // the next epoch's
     const u32 rs = row_salt(S.salt, i);
     const u32 range = A.neg_range;
     u32 base = 0;
@@ -158,8 +168,10 @@ __global__ void __launch_bounds__(TPB) epoch_warp_kernel(Args A, int ep, const f
             q[u] = p;
             if (e < e1) {
                 const float2 x = __ldg(A.er + e);
-                fire[u] = (int)(nf * x.y) > (int)(nf1 * x.y);
+                const int k = (int)(nf * x.y), k2 = (int)(nf2 * x.y);
+                fire[u] = k > (int)(nf1 * x.y);
                 if (fire[u]) q[u] = xy[__float_as_int(x.x)];
+                if (k2 > k) Qn += negatives_closed(x.y, x.y * rcn, ep + 1, k2);
             }
             neg[u] = c < Q;
             o[u] = p;
@@ -175,8 +187,10 @@ __global__ void __launch_bounds__(TPB) epoch_warp_kernel(Args A, int ep, const f
     for (int o = G / 2; o; o >>= 1) {
         fx += __shfl_xor_sync(0xffffffffu, fx, o, G);
         fy += __shfl_xor_sync(0xffffffffu, fy, o, G);
+        Qn += __shfl_xor_sync(0xffffffffu, Qn, o, G);
     }
     if (lane || !valid || !mine) return;
+    A.q[i] = Qn;
     adam_store(A, S, i, p, m0, fx, fy, mv, out);
 }
 
@@ -199,19 +213,27 @@ __global__ void __launch_bounds__(TPB) epoch_heavy_kernel(Args A, int ep, const 
     const float K = A.scale ? (float)(*A.scale) * A.k0 : A.k0;
     const float nf = (float)ep, nf1 = (float)(ep - 1), rcn = A.c_neg;
     const float a = A.a, b = A.b;
-    int q = 0;
-    for (i64 e = e0 + t; e < e1; e += TPB) {
-        const float r = __ldg(A.er + e).y;
-        const int k = (int)(nf * r);
-        if (k > (int)(nf1 * r)) q += negatives_closed(r, r * rcn, ep, k);
-    }
-    sq[t] = q;
-    __syncthreads();
-    for (int o = TPB / 2; o; o >>= 1) {
-        if (t < o) sq[t] += sq[t + o];
+    int Q;
+    if (ep > 1) {
+        Q = A.q[i];
+    } else {
+        int q = 0;
+        for (i64 e = e0 + t; e < e1; e += TPB) {
+            const float r = __ldg(A.er + e).y;
+            const int k = (int)(nf * r);
+            if (k > (int)(nf1 * r)) q += negatives_closed(r, r * rcn, ep, k);
+        }
+        sq[t] = q;
+        __syncthreads();
+        for (int o = TPB / 2; o; o >>= 1) {
+            if (t < o) sq[t] += sq[t + o];
+            __syncthreads();
+        }
+        Q = sq[0];
         __syncthreads();
     }
-    const int Q = sq[0];
+    const float nf2 = (float)(ep + 1);
+    int qn = 0;
     const u32 rs = row_salt(S.salt, i);
     const u32 range = A.neg_range;
     u32 base = 0;
@@ -227,8 +249,10 @@ __global__ void __launch_bounds__(TPB) epoch_heavy_kernel(Args A, int ep, const 
         bool fire = false;
         if (e < e1) {
             const float2 x = __ldg(A.er + e);
-            fire = (int)(nf * x.y) > (int)(nf1 * x.y);
+            const int k = (int)(nf * x.y), k2 = (int)(nf2 * x.y);
+            fire = k > (int)(nf1 * x.y);
             if (fire) qp = xy[__float_as_int(x.x)];
+            if (k2 > k) qn += negatives_closed(x.y, x.y * rcn, ep + 1, k2);
         }
         const bool neg = c < Q;
         if (neg) o = neg_xy[(i32)(base + below(neg_hash(rs, (u32)c), range))];
@@ -237,15 +261,20 @@ __global__ void __launch_bounds__(TPB) epoch_heavy_kernel(Args A, int ep, const 
     }
     sx[t] = fx;
     sy[t] = fy;
+    sq[t] = qn;
     __syncthreads();
     for (int o = TPB / 2; o; o >>= 1) {
         if (t < o) {
             sx[t] += sx[t + o];
             sy[t] += sy[t + o];
+            sq[t] += sq[t + o];
         }
         __syncthreads();
     }
-    if (t == 0) adam_store(A, S, i, p, mv[i], sx[0], sy[0], mv, out);
+    if (t == 0) {
+        A.q[i] = sq[0];
+        adam_store(A, S, i, p, mv[i], sx[0], sy[0], mv, out);
+    }
 }
 
 __global__ void heavy_flag_kernel(i64 n, const i64* ptr, i64 cut, int* flag) {
@@ -399,6 +428,7 @@ __global__ void ratio_kernel(i64 m, const i32* idx, const float* w, const float*
 }
 
 void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
+    TrimPool trim;
     if (g.n == 0 || g.nnz() == 0 || p.n_epochs < 2) return;
     gpu_layout_dev(upload(g), xy, p);
 }
@@ -449,6 +479,7 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     Dev<Step> d_steps(steps.data(), E);
     Dev<float2> d_xy((const float2*)xy, n), d_out(n);
     Dev<float4> d_mv(n);
+    Dev<int> d_q(n);
     CK(cudaMemset(d_mv.p, 0, n * sizeof(float4)));
     const double st[3] = {scale0, -1.0, scale0};
     Dev<double> d_state(st, 3);
@@ -477,6 +508,7 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     A.n = n;
     A.ptr = g.ptr.p;
     A.er = d_er.p;
+    A.q = d_q.p;
     A.steps = d_steps.p;
     A.scale = small ? nullptr : d_state.p;
     A.c_neg = (float)(p.nsr / 1.5);

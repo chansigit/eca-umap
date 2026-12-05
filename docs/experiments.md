@@ -1392,6 +1392,28 @@ which is not merged or released; run directory `$RUNS/eca-umap-20261203/gpu`.
 
   Jobs: 2080 Ti 54787664 / 54788285 / 54788501, V100 54780590 / 54788507, L40S 54780594 / 54787669 / 54788298 /
   54788511. At 200 epochs kidney is now 0.479 s on the 2080 Ti and 0.245 s on the L40S.
+- **v13: each node's negative count one epoch ahead** (`Args.q`). The count needs only the row's ratios, so the
+  epoch before takes it on its pass over the row (`k2 = floor((ep + 1) r)`), and epoch ep reads it with the node's
+  first loads instead of a coalesced pass over the row plus a reduction before any gather. Epoch 1 counts as before.
+  Bit-identical to v12 (2080 Ti, V100). 1200 epochs: kidney 1.574 -> 1.557 s (2080 Ti), 1.283 -> 1.262 s (V100);
+  lymph 0.287 -> 0.282 / 0.278 -> 0.275. Smaller than hoped: the chain it removes was mostly hidden already.
+- **v14: device memory from a stream-ordered pool** (`cudaMallocFromPoolAsync` / `cudaFreeAsync` on the legacy
+  stream, one pool per device, trimmed when an entry point returns). Each `cudaFree` had stopped the host until
+  the device was idle, and a level allocates and frees 20 to 40 buffers, so the host could not queue the next
+  kernels while the device ran. Bit-identical to v12 / v13 on all three GPUs.
+
+  | 1200 epochs, seconds | lung_zoom | pbmc_cross | lymph | kidney |
+  |---|---|---|---|---|
+  | 2080 Ti v13 | 0.051 | 0.183 | 0.282 | 1.557 |
+  | 2080 Ti v14 | 0.045 | 0.171 | 0.267 | 1.546 |
+  | V100 v13 | 0.058 | 0.184 | 0.275 | 1.262 |
+  | V100 v14 | 0.052 | 0.174 | 0.262 | 1.239 |
+  | L40S v12 | 0.037 | 0.098 | 0.137 | 0.557 |
+  | L40S v14 | 0.032 | 0.084 | 0.120 | 0.552 |
+
+  The smaller the set, the more of its time was these stalls: at 200 epochs lung_zoom 0.034 -> 0.028 s (2080 Ti),
+  0.024 -> 0.019 s (L40S); lymph 0.076 -> 0.059 s (L40S). Jobs 54790884 / 54790891 (v13), 54791117 / 54791118 /
+  54791138 (v14).
 - **Rejected: graph terms in float32** (`ECA_UMAP_CUDA_GRAPH_F32=1`, removed after v10). The membership terms as
   `(double)expf(-d / sigma)` instead of float64 `exp`: 2,786 of 378k weights differ on lung_zoom (1,543 rows),
   11,215 rows on lymph, 40,390 on kidney, at most 6e-5 relative. On the 2080 Ti (float64 at 1/32 of float32) the

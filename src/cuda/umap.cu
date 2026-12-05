@@ -167,11 +167,13 @@ void umap_dev(const DevCsr& g, const std::vector<char>& isolated, const float* a
 
 void gpu_umap_pruned(const Csr& g, const std::vector<char>& isolated, const float* anchor, const i64* sample, i64 m,
                      const UmapParams& p, int E, float* out) {
+    TrimPool trim;
     umap_dev(upload(g), isolated, anchor, sample, m, p, E, out);
 }
 
 void gpu_umap_knn(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self, const float* anchor,
                   const i64* sample, i64 m, const UmapParams& p, float* out) {
+    TrimPool trim;
     if (k < 1) throw std::invalid_argument("eca-umap: the kNN table needs at least one column");
     const bool vb = verbose();
     Clock t0 = clock_now();
