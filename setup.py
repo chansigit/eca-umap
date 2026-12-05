@@ -28,8 +28,9 @@ KERNELS = {
 
 
 # ECA_UMAP_CUDA=<CUDA toolkit>: build the GPU layout too (nvcc); without it src/cuda/stub.cpp says it is missing.
-# ECA_UMAP_CUDA_OBJ=<object>: src/cuda/layout.cu compiled beforehand (CUDA 12.8's headers do not compile against
-# glibc 2.41's math declarations, so the release builds compile it on a host with an older glibc).
+# ECA_UMAP_CUDA_OBJ=<object>: src/cuda/all.cu compiled, used when the file exists, else compiled there (needs
+# ECA_UMAP_CUDA). CUDA 12.8's headers do not compile against glibc 2.41's math declarations, so builds on newer
+# systems take an object compiled on an older glibc; tools/build-wheels.sh compiles it once for all its wheels.
 CUDA = os.environ.get("ECA_UMAP_CUDA", "")
 CUDA_OBJ = os.environ.get("ECA_UMAP_CUDA_OBJ", "")
 CUDA_ARCHS = os.environ.get("ECA_UMAP_CUDA_ARCHS", "60,70,75,80,86,89,90").split(",")
@@ -48,12 +49,12 @@ class BuildExt(build_ext):
             objects += self.compiler.compile(
                 [src], output_dir=tmp, include_dirs=["src"],
                 extra_postargs=COMMON + flags + ["-ffp-contract=fast", "-fno-loop-unroll-and-jam"])
-        if CUDA_OBJ:
+        if CUDA_OBJ and os.path.exists(CUDA_OBJ):
             objects.append(CUDA_OBJ)
         elif CUDA:
-            # the GPU layout (src/cuda/layout.cu) for every GPU generation from Pascal on, PTX for later ones; the
-            # CUDA runtime linked statically, so the module needs only the driver, and only when a GPU is used
-            obj = os.path.join(tmp, "cuda_layout.o")
+            # the GPU layout (src/cuda/) for every GPU generation from Pascal on, PTX for later ones; the CUDA runtime
+            # linked statically, so the module needs only the driver, and only when a GPU is used
+            obj = CUDA_OBJ or os.path.join(tmp, "cuda_layout.o")
             gencode = [f"-gencode=arch=compute_{a},code=sm_{a}" for a in CUDA_ARCHS]
             gencode.append(f"-gencode=arch=compute_{CUDA_ARCHS[-1]},code=compute_{CUDA_ARCHS[-1]}")
             self.spawn([os.path.join(CUDA, "bin", "nvcc"), "-O3", "-std=c++17", "-Xcompiler", "-fPIC,-fvisibility=hidden",
