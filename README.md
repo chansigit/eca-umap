@@ -10,11 +10,11 @@ It was written for ECA-RSI, where the layout of a 120,000-cell atlas has to take
 ## Install
 
 ```bash
-pip install eca-umap -f https://github.com/chansigit/eca-umap/releases/expanded_assets/v0.1.0
+pip install eca-umap
 ```
 
-The release has wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.04 and later), CPython
-3.9 to 3.13. Elsewhere build from source (below).
+PyPI has wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.04 and later), CPython 3.9 to
+3.13; the GitHub releases carry the same wheels. Elsewhere build from source (below).
 
 ## Use
 
