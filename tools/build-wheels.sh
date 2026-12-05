@@ -30,8 +30,9 @@ case $KIND in
     sed -i -E "s/^version = \"([^\"]+)\"/version = \"\1+g${SHA:0:7}\"/" "$T/src/pyproject.toml"
     SCRIPT='gcc --version | head -1
       python -m venv venv && venv/bin/pip install -q build auditwheel patchelf
-      venv/bin/python -m build --wheel --outdir dist ./src > build.log 2>&1 || { tail -40 build.log; exit 1; }
-      venv/bin/auditwheel repair -w "$OUT" dist/*.whl' ;;
+      export PATH=$PWD/venv/bin:$PATH  # auditwheel runs patchelf from PATH
+      python -m build --wheel --outdir dist ./src > build.log 2>&1 || { tail -40 build.log; exit 1; }
+      auditwheel repair -w "$OUT" dist/*.whl' ;;
   *) echo "general or image" >&2; exit 2 ;;
 esac
 # --cleanenv: the host's compiler settings must not reach the image's compiler.
