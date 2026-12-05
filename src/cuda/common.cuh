@@ -52,6 +52,28 @@ struct DevCsr {
     Dev<float> w;
 };
 
+inline DevCsr upload(const Csr& g) {
+    DevCsr d;
+    d.n = g.n;
+    d.nnz = g.nnz();
+    d.ptr = Dev<i64>(g.ptr.data(), g.ptr.size());
+    d.idx = Dev<i32>(g.idx.data(), g.idx.size());
+    d.w = Dev<float>(g.w.data(), g.w.size());
+    return d;
+}
+
+inline Csr download(const DevCsr& d) {
+    Csr g;
+    g.n = d.n;
+    g.ptr.resize(d.n + 1);
+    g.idx.resize(d.nnz);
+    g.w.resize(d.nnz);
+    d.ptr.to_host(g.ptr.data(), d.n + 1);
+    d.idx.to_host(g.idx.data(), d.nnz);
+    d.w.to_host(g.w.data(), d.nnz);
+    return g;
+}
+
 constexpr int TPB = 256;
 // at least one block: a launch of none fails ("invalid configuration argument"); every kernel checks its bound
 inline unsigned blocks(i64 n) { return n > 0 ? (unsigned)((n + TPB - 1) / TPB) : 1u; }

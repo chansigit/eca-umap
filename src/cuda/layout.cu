@@ -23,6 +23,8 @@
 
 namespace eu {
 
+void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p);
+
 namespace {
 
 // tanh(u) / u as a function of u^2 (kernel.cpp)
@@ -344,14 +346,31 @@ bool gpu_available(std::string* info) {
     return true;
 }
 
+__global__ void ratio_kernel(i64 m, const float* w, const float* wmax, float* r) {
+    const i64 e = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e < m) r[e] = __fdiv_rn(w[e], *wmax);  // as the CPU's w / w_max
+}
+
 void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
-    const i64 n = g.n, nnz = g.nnz();
+    if (g.n == 0 || g.nnz() == 0 || p.n_epochs < 2) return;
+    gpu_layout_dev(upload(g), xy, p);
+}
+
+// The optimization of xy (host, n x 2, in place) on graph g already on the device
+void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
+    const i64 n = g.n, nnz = g.nnz;
     const int E = p.n_epochs;
+    if (n == 0 || nnz == 0 || E < 2) return;  // epoch 0 never fires an edge
     const bool vb = verbose();
     Clock t0 = clock_now();
-    const float wmax = *std::max_element(g.w.begin(), g.w.end());
-    std::vector<float> r(nnz);
-    for (i64 e = 0; e < nnz; ++e) r[e] = g.w[e] / wmax;
+    Dev<float> d_r(nnz), d_wmax(1);
+    {
+        size_t tb = 0;
+        CK(cub::DeviceReduce::Max(nullptr, tb, g.w.p, d_wmax.p, (int)nnz));
+        Dev<char> tmp(tb);
+        CK(cub::DeviceReduce::Max(tmp.p, tb, g.w.p, d_wmax.p, (int)nnz));
+    }
+    ratio_kernel<<<blocks(nnz), TPB>>>(nnz, g.w.p, d_wmax.p, d_r.p);
     // ECA_UMAP_CUDA_KERNEL=thread: one thread per node (the first version, for comparison); else G lanes per node,
     // ECA_UMAP_CUDA_LANES = 4, 8, 16 or 32 (default 32) (experiments, 2026-12-04)
     const char* kv = std::getenv("ECA_UMAP_CUDA_KERNEL");
@@ -361,10 +380,12 @@ void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
     if (G != 4 && G != 8 && G != 16 && G != 32) throw std::invalid_argument("ECA_UMAP_CUDA_LANES must be 4, 8, 16 or 32");
     std::vector<i32> order;  // the thread kernel's nodes by decreasing degree (its warps get alike work)
     if (!warp) {
+        std::vector<i64> hp(n + 1);
+        g.ptr.to_host(hp.data(), n + 1);
         order.resize(n);
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(),
-                         [&](i32 x, i32 y) { return g.ptr[x + 1] - g.ptr[x] > g.ptr[y + 1] - g.ptr[y]; });
+                         [&](i32 x, i32 y) { return hp[x + 1] - hp[x] > hp[y + 1] - hp[y]; });
     }
 
     const bool small = n <= SMALL;
@@ -388,9 +409,7 @@ void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
         S.fr_salt = mix64(es ^ 0xada9ULL);
     }
 
-    Dev<i64> d_ptr(g.ptr.data(), n + 1);
-    Dev<i32> d_idx(g.idx.data(), nnz), d_order(order.data(), order.size());
-    Dev<float> d_r(r.data(), nnz);
+    Dev<i32> d_order(order.data(), order.size());
     Dev<Step> d_steps(steps.data(), E);
     Dev<float2> d_xy((const float2*)xy, n), d_out(n);
     Dev<float4> d_mv(n);
@@ -418,8 +437,8 @@ void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
 
     Args A;
     A.n = n;
-    A.ptr = d_ptr.p;
-    A.idx = d_idx.p;
+    A.ptr = g.ptr.p;
+    A.idx = g.idx.p;
     A.r = d_r.p;
     A.order = d_order.p;
     A.steps = d_steps.p;

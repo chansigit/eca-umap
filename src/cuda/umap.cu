@@ -1,0 +1,205 @@
+// umap() on the GPU with the graph kept on the device: the kNN table or the pruned graph goes up once and the
+// layout comes down once. Each level of the recursive initialization coarsens, lays out and expands on the device;
+// what stays on the host is what is small or serial: the parts' anchors, the base case (at most 1024 nodes), the
+// centring and rotation of each level (from the expanded coordinates, n x 2) and the start's rescale.
+#include <cub/device/device_reduce.cuh>
+#include <cub/device/device_scan.cuh>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+#include "common.cuh"
+
+namespace eu {
+namespace {
+
+// init.cpp's expand: each node halfway between its part's position and the weighted mean of its neighbours'
+// parts, in float64 in row order without fused multiply-adds (the CPU's result for the same input)
+__global__ void expand_kernel(i64 n, const i64* ptr, const i32* idx, const float* w, const i32* lab, const float* Y,
+                              double* out) {
+    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double tw = 0.0, s0 = 0.0, s1 = 0.0;
+    for (i64 e = ptr[i]; e < ptr[i + 1]; ++e) {
+        const double we = (double)w[e];
+        const i64 l = lab[idx[e]];
+        tw = __dadd_rn(tw, we);
+        s0 = __dadd_rn(s0, __dmul_rn(we, (double)Y[2 * l]));
+        s1 = __dadd_rn(s1, __dmul_rn(we, (double)Y[2 * l + 1]));
+    }
+    if (tw > 0.0) {
+        s0 = __ddiv_rn(s0, tw);
+        s1 = __ddiv_rn(s1, tw);
+    }
+    const i64 o = lab[i];
+    out[2 * i] = __dmul_rn(0.5, __dadd_rn(s0, (double)Y[2 * o]));
+    out[2 * i + 1] = __dmul_rn(0.5, __dadd_rn(s1, (double)Y[2 * o + 1]));
+}
+
+// api.cpp's pruning: entries below thr or zero are dropped; a row without a non-zero entry is isolated
+__global__ void prune_count_kernel(i64 n, const i64* ptr, const float* w, float thr, i64* cnt, char* iso) {
+    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    i64 c = 0;
+    char z = 1;
+    for (i64 e = ptr[i]; e < ptr[i + 1]; ++e) {
+        if (w[e] != 0.0f) z = 0;
+        c += !(w[e] < thr) && w[e] != 0.0f;
+    }
+    cnt[i] = c;
+    iso[i] = z;
+}
+
+__global__ void prune_fill_kernel(i64 n, const i64* ptr, const i32* idx, const float* w, float thr, const i64* nptr,
+                                  i32* nidx, float* nw) {
+    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    i64 o = nptr[i];
+    for (i64 e = ptr[i]; e < ptr[i + 1]; ++e)
+        if (!(w[e] < thr) && w[e] != 0.0f) {
+            nidx[o] = idx[e];
+            nw[o++] = w[e];
+        }
+}
+
+DevCsr prune_dev(const DevCsr& f, float thr, std::vector<char>& isolated) {
+    const i64 n = f.n;
+    Dev<i64> cnt(n);
+    Dev<char> iso(n);
+    prune_count_kernel<<<blocks(n), TPB>>>(n, f.ptr.p, f.w.p, thr, cnt.p, iso.p);
+    DevCsr g;
+    g.n = n;
+    g.ptr = Dev<i64>(n + 1);
+    CK(cudaMemset(g.ptr.p, 0, sizeof(i64)));
+    {
+        size_t tb = 0;
+        CK(cub::DeviceScan::InclusiveSum(nullptr, tb, cnt.p, g.ptr.p + 1, (int)n));
+        Dev<char> tmp(tb);
+        CK(cub::DeviceScan::InclusiveSum(tmp.p, tb, cnt.p, g.ptr.p + 1, (int)n));
+    }
+    CK(cudaMemcpy(&g.nnz, g.ptr.p + n, sizeof(i64), cudaMemcpyDeviceToHost));
+    g.idx = Dev<i32>(g.nnz);
+    g.w = Dev<float>(g.nnz);
+    prune_fill_kernel<<<blocks(n), TPB>>>(n, f.ptr.p, f.idx.p, f.w.p, thr, g.ptr.p, g.idx.p, g.w.p);
+    isolated.resize(n);
+    iso.to_host(isolated.data(), n);
+    CK(cudaGetLastError());
+    return g;
+}
+
+// init.cpp's level() with the level's graph G (and the sums L of the level above) on the device
+std::vector<float> level_dev(const DevCsr& G, DevCsrD&& L, bool top, const std::vector<float>& D, const Sampled& S,
+                             double a, double b, i64 approx, int epochs, int depth, const InitParams& p) {
+    const i64 n = G.n;
+    if (n <= BASE_THRESHOLD) return base_case(download(G), D, S, depth);
+    const i64 parts = level_parts(n, approx);
+    const u64 lseed = level_seed(p.seed, depth);
+    const bool vb = verbose();
+    char buf[128];
+    Clock t = clock_now();
+    DevCoarse C = gpu_coarsen_dev(G, top ? nullptr : &L, parts, lseed);
+    L = DevCsrD();  // the level above's sums are not needed any more
+    std::vector<i32> labels(n);
+    C.labels.to_host(labels.data(), n);
+    if (vb) {
+        std::snprintf(buf, sizeof buf, "level %d: coarsen %lld nodes (%lld edges) into %lld parts (cuda)", depth,
+                      (long long)n, (long long)G.nnz, (long long)parts);
+        report(buf, t);
+    }
+    Sampled S2;
+    std::vector<float> D2;
+    part_anchors(labels.data(), n, parts, D, S, D2, S2);
+    std::vector<i32>().swap(labels);
+    std::vector<float> Y = level_dev(C.T, std::move(C.S), false, D2, S2, std::pow(a, 0.25), std::pow(b, 0.25),
+                                     parts / 4, (int)((double)epochs * std::sqrt(2.0)), depth + 1, p);
+    std::vector<float>().swap(D2);
+    t = clock_now();
+    gpu_layout_dev(C.T, Y.data(), level_layout(a, b, epochs, parts, lseed, p));
+    if (vb) {
+        std::snprintf(buf, sizeof buf, "level %d: layout of %lld parts (%lld edges), %d epochs (cuda)", depth,
+                      (long long)parts, (long long)C.T.nnz, epochs);
+        report(buf, t);
+    }
+    t = clock_now();
+    std::vector<double> ex(2 * n);
+    {
+        Dev<float> dY(Y.data(), Y.size());
+        Dev<double> dex(2 * n);
+        expand_kernel<<<blocks(n), TPB>>>(n, G.ptr.p, G.idx.p, G.w.p, C.labels.p, dY.p, dex.p);
+        dex.to_host(ex.data(), 2 * n);
+    }
+    std::vector<float> res = centre_and_rotate(ex, n, D, S);
+    if (vb) {
+        std::snprintf(buf, sizeof buf, "level %d: expand and rotate (cuda)", depth);
+        report(buf, t);
+    }
+    return res;
+}
+
+// the steps of umap() after the pruning, on the pruned graph g (device)
+void umap_dev(const DevCsr& g, const std::vector<char>& isolated, const float* anchor, const i64* sample, i64 m,
+              const UmapParams& p, int E, float* out) {
+    const i64 n = g.n;
+    const bool vb = verbose();
+    Clock t = clock_now();
+    std::vector<i64> smp(sample, sample + (sample ? m : 0));
+    std::vector<float> D;
+    const Sampled S = sampled_of(n, anchor, smp, D);
+    const InitParams ip = init_params(p);
+    std::vector<float> xy = level_dev(g, DevCsrD(), true, D, S, std::pow(ip.a, 0.25), std::pow(ip.b, 0.25), -1, 50,
+                                      1, ip);
+    if (vb) report("initialization (cuda)", t);
+    scale_start(xy.data(), n, p);
+    t = clock_now();
+    gpu_layout_dev(g, xy.data(), layout_params(p, E));
+    if (vb) {
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "layout of %lld nodes, %lld edges, %d epochs (cuda)", (long long)n,
+                      (long long)g.nnz, E);
+        report(buf, t);
+    }
+    write_out(xy.data(), isolated.data(), n, out);
+}
+
+}  // namespace
+
+void gpu_umap_pruned(const Csr& g, const std::vector<char>& isolated, const float* anchor, const i64* sample, i64 m,
+                     const UmapParams& p, int E, float* out) {
+    umap_dev(upload(g), isolated, anchor, sample, m, p, E, out);
+}
+
+void gpu_umap_knn(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self, const float* anchor,
+                  const i64* sample, i64 m, const UmapParams& p, float* out) {
+    if (k < 1) throw std::invalid_argument("eca-umap: the kNN table needs at least one column");
+    const bool vb = verbose();
+    Clock t0 = clock_now();
+    const int E = p.n_epochs >= 0 ? p.n_epochs : default_epochs(n);
+    DevCsr f;
+    {
+        Dev<i64> ki(knn_idx, (size_t)n * k);
+        Dev<float> kd(knn_dist, (size_t)n * k);
+        f = gpu_fuzzy_graph_dev(n, k, ki.p, kd.p, fix_self);
+    }
+    if (vb) report("graph (cuda)", t0);
+    // api.cpp's pruning: below w_max / epochs never fires (runs of at most 10 epochs prune at the default)
+    float wmax = 0.0f;
+    {
+        Dev<float> d_wmax(1);
+        size_t tb = 0;
+        CK(cub::DeviceReduce::Max(nullptr, tb, f.w.p, d_wmax.p, (int)f.nnz));
+        Dev<char> tmp(std::max<size_t>(tb, 1));
+        CK(cub::DeviceReduce::Max(tmp.p, tb, f.w.p, d_wmax.p, (int)f.nnz));
+        if (f.nnz) d_wmax.to_host(&wmax, 1);
+    }
+    const float thr = wmax / (float)(E > 10 ? E : default_epochs(n));
+    std::vector<char> isolated;
+    DevCsr g = prune_dev(f, thr, isolated);
+    f = DevCsr();
+    if (vb) report("graph and prune (cuda)", t0);
+    umap_dev(g, isolated, anchor, sample, m, p, E, out);
+    if (vb) report("total (cuda)", t0);
+}
+
+}  // namespace eu

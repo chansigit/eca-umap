@@ -22,4 +22,14 @@ Coarse gpu_coarsen(const Csr&, const CsrD*, i64, u64) {
     throw std::runtime_error("eca-umap was built without CUDA");
 }
 
+void gpu_umap_pruned(const Csr&, const std::vector<char>&, const float*, const i64*, i64, const UmapParams&, int,
+                     float*) {
+    throw std::runtime_error("eca-umap was built without CUDA");
+}
+
+void gpu_umap_knn(i64, int, const i64*, const float*, bool, const float*, const i64*, i64, const UmapParams&,
+                  float*) {
+    throw std::runtime_error("eca-umap was built without CUDA");
+}
+
 }  // namespace eu

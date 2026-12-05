@@ -146,11 +146,28 @@ struct InitParams {
     u64 seed = 0;
     int threads = 1;
     int kernel = 0;
-    int device = 0;  // 1: coarsening and level layouts on the GPU (the same coarsening as the CPU's)
 };
 // Initial coordinates (n x 2). anchor: m x 2 coordinates of the sampled nodes `sample` (sorted; empty = all).
 std::vector<float> recursive_init(const Csr& g, const float* anchor, const std::vector<i64>& sample,
                                   const InitParams& p);
+
+// Pieces of a level that the GPU's levels share (src/cuda/init.cu): a level of at most BASE_THRESHOLD nodes is
+// placed from the anchor; the nodes that have anchor rows; the parts' anchors; the expanded coordinates centred and
+// rotated onto the anchor.
+constexpr i64 BASE_THRESHOLD = 1024;
+struct Sampled {
+    bool all = true;
+    std::vector<i64> pos;  // anchor row of node i, -1 if not sampled (empty when all)
+    i64 at(i64 i) const { return all ? i : pos[i]; }
+};
+std::vector<float> base_case(const Csr& G, const std::vector<float>& D, const Sampled& S, int depth);
+void part_anchors(const i32* labels, i64 n, i64 parts, const std::vector<float>& D, const Sampled& S,
+                  std::vector<float>& D2, Sampled& S2);
+std::vector<float> centre_and_rotate(std::vector<double>& ex, i64 n, const std::vector<float>& D, const Sampled& S);
+i64 level_parts(i64 n, i64 approx);                 // parts of a level (approx < 0: the top level's rule)
+u64 level_seed(u64 seed, int depth);
+LayoutParams level_layout(double a, double b, int epochs, i64 parts, u64 lseed, const InitParams& p);
+Sampled sampled_of(i64 n, const float* anchor, const std::vector<i64>& sample, std::vector<float>& D);
 
 // One coarsening step, exposed for tests. L = summed weights of the level above (null at the top level).
 struct Coarse {
@@ -175,6 +192,7 @@ Csr fuzzy_graph(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fi
 Csr gpu_fuzzy_graph(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self);
 
 // ---------------------------------------------------------------- whole layout
+inline int default_epochs(i64 n) { return n <= 10000 ? 500 : 1200; }  // umap-learn: 200
 struct UmapParams {
     double a = 1.577, b = 0.895, gamma = 1.0, alpha0 = 1.0;
     double init_scale = 0.15;  // umap-learn's init_scale_factor (its default 1)
@@ -191,6 +209,18 @@ struct UmapParams {
 // nodes without any edge get NaN, as umap-learn's UMAP class does.
 void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* anchor, const i64* sample, i64 m,
           const UmapParams& p, float* out);
+// The steps of umap() the GPU path shares (api.cpp): the parameters of the initialization and of the main layout
+// (E epochs), the start's rescale, the result with NaN for isolated nodes.
+InitParams init_params(const UmapParams& p);
+LayoutParams layout_params(const UmapParams& p, int E);
+void scale_start(float* xy, i64 n, const UmapParams& p);
+void write_out(const float* xy, const char* isolated, i64 n, float* out);
+// After umap()'s pruning, on the GPU (src/cuda/umap.cu); from a kNN table on the GPU throughout (graph and pruning
+// there too).
+void gpu_umap_pruned(const Csr& g, const std::vector<char>& isolated, const float* anchor, const i64* sample, i64 m,
+                     const UmapParams& p, int E, float* out);
+void gpu_umap_knn(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self, const float* anchor,
+                  const i64* sample, i64 m, const UmapParams& p, float* out);
 
 // ---------------------------------------------------------------- kernels (one build per CPU family)
 // Per-thread buffers of the optimized epoch kernels, allocated once per optimization (not per epoch, and not inside

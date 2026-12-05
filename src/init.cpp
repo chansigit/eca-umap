@@ -16,7 +16,6 @@ namespace eu {
 
 namespace {
 
-constexpr i64 BASE_THRESHOLD = 1024;
 constexpr int N_ITER = 100;
 constexpr double SHARE = 0.1;
 
@@ -49,12 +48,7 @@ void centre(float* xy, i64 n) {
     for (i64 i = 0; i < n; ++i) { xy[2 * i] -= m0; xy[2 * i + 1] -= m1; }
 }
 
-// Nodes of a level that have anchor coordinates: all, or a mask with the position of each in the anchor rows.
-struct Sampled {
-    bool all = true;
-    std::vector<i64> pos;  // anchor row of node i, -1 if not sampled (empty when all)
-    i64 at(i64 i) const { return all ? i : pos[i]; }
-};
+}  // namespace
 
 std::vector<float> base_case(const Csr& G, const std::vector<float>& D, const Sampled& S, int depth) {
     const i64 n = G.n;
@@ -98,6 +92,8 @@ std::vector<float> base_case(const Csr& G, const std::vector<float>& D, const Sa
     for (i64 i = 0; i < 2 * n; ++i) res[i] = (float)((double)res[i] * k);
     return res;
 }
+
+namespace {
 
 // Summed weights between parts, S = R^T W R, rows sorted. Sums of float32 weights in float64 are exact here
 // (weights are multiples of 2^-33 after pruning and totals stay far below 2^20), so the order does not matter.
@@ -398,84 +394,38 @@ void procrustes(const float* D, const float* X, i64 m, float rot[4]) {
     rot[0] = (float)co; rot[1] = (float)-si; rot[2] = (float)si; rot[3] = (float)co;
 }
 
-namespace {
-
-std::vector<float> level(const Csr& G, CsrD&& L, bool top, const std::vector<float>& D, const Sampled& S,
-                         double a, double b, i64 approx, int epochs, int depth, const InitParams& p) {
-    const i64 n = G.n;
-    if (n <= BASE_THRESHOLD) return base_case(G, D, S, depth);
-    i64 parts = approx >= 0 ? approx : std::max<i64>(BASE_THRESHOLD, n / 4);
-    parts = std::min<i64>(parts, n / 2);
-    if (parts < 2) parts = 2;
-    const u64 lseed = mix64(p.seed ^ (0x1000193ULL * (u64)depth));
-    const bool vb = verbose();
-    char buf[128];
-    Clock t = clock_now();
-    Coarse C = p.device == 1 ? gpu_coarsen(G, top ? nullptr : &L, parts, lseed)
-                             : coarsen(G, top ? nullptr : &L, parts, lseed, p.threads);
-    L = CsrD();  // the level above's sums are not needed any more
-    if (vb) {
-        std::snprintf(buf, sizeof buf, "level %d: coarsen %lld nodes (%lld edges) into %lld parts", depth,
-                      (long long)n, (long long)G.nnz(), (long long)parts);
-        report(buf, t);
+// anchor of each part: the mean of its sampled members' anchors (parts without one stay unsampled)
+void part_anchors(const i32* labels, i64 n, i64 parts, const std::vector<float>& D, const Sampled& S,
+                  std::vector<float>& D2, Sampled& S2) {
+    std::vector<i64> cnt(parts, 0);
+    std::vector<double> acc(2 * parts, 0.0);
+    for (i64 i = 0; i < n; ++i) {
+        const i64 k = S.at(i);
+        if (k >= 0) ++cnt[labels[i]];
     }
-
-    // anchor of each part: the mean of its sampled members' anchors (parts without one stay unsampled)
-    Sampled S2;
-    std::vector<float> D2;
-    {
-        std::vector<i64> cnt(parts, 0);
-        std::vector<double> acc(2 * parts, 0.0);
-        for (i64 i = 0; i < n; ++i) {
-            const i64 k = S.at(i);
-            if (k >= 0) ++cnt[C.labels[i]];
-        }
-        std::vector<double> inv(parts);
-        for (i64 P = 0; P < parts; ++P) inv[P] = cnt[P] ? 1.0 / (double)cnt[P] : 0.0;
-        for (i64 i = 0; i < n; ++i) {
-            const i64 k = S.at(i);
-            if (k < 0) continue;
-            const i64 P = C.labels[i];
-            acc[2 * P] += inv[P] * (double)D[2 * k];
-            acc[2 * P + 1] += inv[P] * (double)D[2 * k + 1];
-        }
-        S2.all = std::all_of(cnt.begin(), cnt.end(), [](i64 c) { return c > 0; });
-        if (!S2.all) S2.pos.assign(parts, -1);
-        for (i64 P = 0; P < parts; ++P) {
-            if (!cnt[P]) continue;
-            if (!S2.all) S2.pos[P] = (i64)D2.size() / 2;
-            D2.push_back((float)acc[2 * P]);
-            D2.push_back((float)acc[2 * P + 1]);
-        }
+    std::vector<double> inv(parts);
+    for (i64 P = 0; P < parts; ++P) inv[P] = cnt[P] ? 1.0 / (double)cnt[P] : 0.0;
+    for (i64 i = 0; i < n; ++i) {
+        const i64 k = S.at(i);
+        if (k < 0) continue;
+        const i64 P = labels[i];
+        acc[2 * P] += inv[P] * (double)D[2 * k];
+        acc[2 * P + 1] += inv[P] * (double)D[2 * k + 1];
     }
-    std::vector<float> Y = level(C.T, std::move(C.S), false, D2, S2, std::pow(a, 0.25), std::pow(b, 0.25),
-                                 parts / 4, (int)((double)epochs * std::sqrt(2.0)), depth + 1, p);
-    std::vector<float>().swap(D2);
-
-    LayoutParams lp;
-    lp.a = a;
-    lp.b = b;
-    lp.gamma = 4.0;
-    lp.alpha0 = 0.5;
-    lp.n_epochs = epochs;
-    lp.nsr = 1;
-    lp.nsel = std::min<i64>(parts, std::max<i64>(1, (i64)std::nearbyint(0.5 * (double)parts)));
-    lp.good_init = parts / 4 > BASE_THRESHOLD;
-    lp.seed = mix64(lseed ^ 0x6c61796f7574ULL);
-    lp.threads = p.threads;
-    lp.kernel = p.kernel;
-    lp.device = p.device;
-    t = clock_now();
-    optimize_layout(C.T, Y.data(), lp);
-    if (vb) {
-        std::snprintf(buf, sizeof buf, "level %d: layout of %lld parts (%lld edges), %d epochs", depth,
-                      (long long)parts, (long long)C.T.nnz(), epochs);
-        report(buf, t);
+    S2.all = std::all_of(cnt.begin(), cnt.end(), [](i64 c) { return c > 0; });
+    S2.pos.clear();
+    D2.clear();
+    if (!S2.all) S2.pos.assign(parts, -1);
+    for (i64 P = 0; P < parts; ++P) {
+        if (!cnt[P]) continue;
+        if (!S2.all) S2.pos[P] = (i64)D2.size() / 2;
+        D2.push_back((float)acc[2 * P]);
+        D2.push_back((float)acc[2 * P + 1]);
     }
-    t = clock_now();
+}
 
-    std::vector<double> ex(2 * n);
-    expand(G, C.labels.data(), Y.data(), ex.data(), p.threads);
+// the expanded coordinates (ex, n x 2 float64) centred, as float32, and rotated onto the anchor
+std::vector<float> centre_and_rotate(std::vector<double>& ex, i64 n, const std::vector<float>& D, const Sampled& S) {
     double m[2] = {0, 0};
     for (i64 i = 0; i < n; ++i) { m[0] += ex[2 * i]; m[1] += ex[2 * i + 1]; }
     m[0] /= (double)n;
@@ -499,6 +449,84 @@ std::vector<float> level(const Csr& G, CsrD&& L, bool top, const std::vector<flo
         res[2 * i] = x * rot[0] + y * rot[2];
         res[2 * i + 1] = x * rot[1] + y * rot[3];
     }
+    return res;
+}
+
+i64 level_parts(i64 n, i64 approx) {
+    i64 parts = approx >= 0 ? approx : std::max<i64>(BASE_THRESHOLD, n / 4);
+    parts = std::min<i64>(parts, n / 2);
+    return parts < 2 ? 2 : parts;
+}
+
+u64 level_seed(u64 seed, int depth) { return mix64(seed ^ (0x1000193ULL * (u64)depth)); }
+
+LayoutParams level_layout(double a, double b, int epochs, i64 parts, u64 lseed, const InitParams& p) {
+    LayoutParams lp;
+    lp.a = a;
+    lp.b = b;
+    lp.gamma = 4.0;
+    lp.alpha0 = 0.5;
+    lp.n_epochs = epochs;
+    lp.nsr = 1;
+    lp.nsel = std::min<i64>(parts, std::max<i64>(1, (i64)std::nearbyint(0.5 * (double)parts)));
+    lp.good_init = parts / 4 > BASE_THRESHOLD;
+    lp.seed = mix64(lseed ^ 0x6c61796f7574ULL);
+    lp.threads = p.threads;
+    lp.kernel = p.kernel;
+    return lp;
+}
+
+Sampled sampled_of(i64 n, const float* anchor, const std::vector<i64>& sample, std::vector<float>& D) {
+    Sampled S;
+    if (sample.empty()) {
+        D.assign(anchor, anchor + 2 * n);
+    } else {
+        S.all = false;
+        S.pos.assign(n, -1);
+        for (size_t k = 0; k < sample.size(); ++k) S.pos[sample[k]] = (i64)k;
+        D.assign(anchor, anchor + 2 * sample.size());
+    }
+    return S;
+}
+
+namespace {
+
+std::vector<float> level(const Csr& G, CsrD&& L, bool top, const std::vector<float>& D, const Sampled& S,
+                         double a, double b, i64 approx, int epochs, int depth, const InitParams& p) {
+    const i64 n = G.n;
+    if (n <= BASE_THRESHOLD) return base_case(G, D, S, depth);
+    const i64 parts = level_parts(n, approx);
+    const u64 lseed = level_seed(p.seed, depth);
+    const bool vb = verbose();
+    char buf[128];
+    Clock t = clock_now();
+    Coarse C = coarsen(G, top ? nullptr : &L, parts, lseed, p.threads);
+    L = CsrD();  // the level above's sums are not needed any more
+    if (vb) {
+        std::snprintf(buf, sizeof buf, "level %d: coarsen %lld nodes (%lld edges) into %lld parts", depth,
+                      (long long)n, (long long)G.nnz(), (long long)parts);
+        report(buf, t);
+    }
+
+    Sampled S2;
+    std::vector<float> D2;
+    part_anchors(C.labels.data(), n, parts, D, S, D2, S2);
+    std::vector<float> Y = level(C.T, std::move(C.S), false, D2, S2, std::pow(a, 0.25), std::pow(b, 0.25),
+                                 parts / 4, (int)((double)epochs * std::sqrt(2.0)), depth + 1, p);
+    std::vector<float>().swap(D2);
+
+    t = clock_now();
+    optimize_layout(C.T, Y.data(), level_layout(a, b, epochs, parts, lseed, p));
+    if (vb) {
+        std::snprintf(buf, sizeof buf, "level %d: layout of %lld parts (%lld edges), %d epochs", depth,
+                      (long long)parts, (long long)C.T.nnz(), epochs);
+        report(buf, t);
+    }
+    t = clock_now();
+
+    std::vector<double> ex(2 * n);
+    expand(G, C.labels.data(), Y.data(), ex.data(), p.threads);
+    std::vector<float> res = centre_and_rotate(ex, n, D, S);
     if (vb) {
         std::snprintf(buf, sizeof buf, "level %d: expand and rotate", depth);
         report(buf, t);
@@ -510,17 +538,8 @@ std::vector<float> level(const Csr& G, CsrD&& L, bool top, const std::vector<flo
 
 std::vector<float> recursive_init(const Csr& g, const float* anchor, const std::vector<i64>& sample,
                                   const InitParams& p) {
-    const i64 n = g.n;
-    Sampled S;
     std::vector<float> D;
-    if (sample.empty()) {
-        D.assign(anchor, anchor + 2 * n);
-    } else {
-        S.all = false;
-        S.pos.assign(n, -1);
-        for (size_t k = 0; k < sample.size(); ++k) S.pos[sample[k]] = (i64)k;
-        D.assign(anchor, anchor + 2 * sample.size());
-    }
+    const Sampled S = sampled_of(g.n, anchor, sample, D);
     return level(g, CsrD(), true, D, S, std::pow(p.a, 0.25), std::pow(p.b, 0.25), -1, 50, 1, p);
 }
 

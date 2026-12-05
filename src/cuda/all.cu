@@ -2,3 +2,4 @@
 #include "graph.cu"
 #include "layout.cu"
 #include "coarsen.cu"
+#include "umap.cu"

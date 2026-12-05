@@ -68,6 +68,9 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
     vector[double] alpha_schedule(int n_epochs, double alpha0, cbool good_init) except +
     const char* epoch_kernel_name() except +
     cbool gpu_available(string* info) except +
+    void gpu_umap_knn(int64_t n, int k, const int64_t* knn_idx, const float* knn_dist, cbool fix_self,
+                      const float* anchor, const int64_t* sample, int64_t m, const UmapParams& p,
+                      float* out) except +
 
 
 cdef Csr to_csr(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w):
@@ -145,6 +148,34 @@ def layout(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, c
     cdef const float* wp = &w[0] if w.shape[0] else NULL
     with nogil:
         umap(n, &ptr[0], ip, wp, &anchor[0, 0], sp, m, p, &o[0, 0])
+    return out
+
+
+def layout_knn(const int64_t[:, ::1] knn_idx, const float[:, ::1] knn_dist, bint fix_self,
+               const float[:, ::1] anchor, sample, double a, double b, int n_epochs, double gamma, double alpha0,
+               int nsr, int64_t nsel, uint64_t seed, double init_scale):
+    """umap() on the CUDA device from a kNN table: the graph, its pruning and the layout stay on the device."""
+    cdef int64_t n = knn_idx.shape[0]
+    cdef int k = knn_idx.shape[1]
+    if n < 1 or k < 1 or knn_dist.shape[0] != n or knn_dist.shape[1] != k:
+        raise ValueError("knn_idx and knn_dist must be n x k tables of the same shape, n, k >= 1")
+    if anchor.shape[1] != 2 or anchor.shape[0] != (n if sample is None else len(sample)):
+        raise ValueError("anchor must have two columns and a row per node (or per sampled node)")
+    cdef UmapParams p
+    p.a = a; p.b = b; p.gamma = gamma; p.alpha0 = alpha0; p.n_epochs = n_epochs; p.nsr = nsr; p.nsel = nsel
+    p.init_scale = init_scale
+    p.seed = seed; p.threads = 1; p.kernel = 0; p.pin = False; p.device = 1
+    out = np.empty((n, 2), dtype=np.float32)
+    cdef float[:, ::1] o = out
+    cdef const int64_t[::1] s
+    cdef const int64_t* sp = NULL
+    cdef int64_t m = 0
+    if sample is not None:
+        s = sample
+        sp = &s[0]
+        m = s.shape[0]
+    with nogil:
+        gpu_umap_knn(n, k, &knn_idx[0, 0], &knn_dist[0, 0], fix_self, &anchor[0, 0], sp, m, p, &o[0, 0])
     return out
 
 

@@ -98,7 +98,7 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
     const Pin pin(p.pin ? p.threads : 1);
     const bool vb = verbose();
     Clock t0 = clock_now();
-    const int E_default = n <= 10000 ? 500 : 1200;  // umap-learn: 200; where knn converged on 19 datasets
+    const int E_default = default_epochs(n);  // where knn converged on 19 datasets
     const int E = p.n_epochs >= 0 ? p.n_epochs : E_default;  // 0: the scaled initialization (no epoch fires)
     // edges below w_max / n_epochs never fire; umap-learn drops them before the initialization too. Runs of at
     // most 10 epochs prune at the default number of epochs, as umap-learn does (its default being 200, ours
@@ -133,50 +133,39 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
             if (!(w[e] < thr) && w[e] != 0.0f) { g.idx[o] = idx[e]; g.w[o++] = w[e]; }
 
     if (vb) report("prune", t0);
+    if (p.device == 1) {  // the rest on the GPU, the pruned graph uploaded once (src/cuda/umap.cu)
+        gpu_umap_pruned(g, isolated, anchor, sample, m, p, E, out);
+        if (vb) report("total", t0);
+        return;
+    }
     Clock t1 = clock_now();
+    std::vector<i64> smp(sample, sample + (sample ? m : 0));
+    std::vector<float> xy = recursive_init(g, anchor, smp, init_params(p));
+    if (vb) report("initialization", t1);
+    scale_start(xy.data(), n, p);
+    t1 = clock_now();
+    optimize_layout(g, xy.data(), layout_params(p, E));
+    if (vb) {
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "layout of %lld nodes, %lld edges, %d epochs", (long long)n,
+                      (long long)g.nnz(), E);
+        report(buf, t1);
+        report("total", t0);
+    }
+    write_out(xy.data(), isolated.data(), n, out);
+}
+
+InitParams init_params(const UmapParams& p) {
     InitParams ip;
     ip.a = p.a;
     ip.b = p.b;
     ip.seed = mix64(p.seed ^ 0x696e6974ULL);
     ip.threads = p.threads;
     ip.kernel = p.kernel;
-    ip.device = p.device;
-    std::vector<i64> smp(sample, sample + (sample ? m : 0));
-    std::vector<float> xy = recursive_init(g, anchor, smp, ip);
-    if (vb) report("initialization", t1);
+    return ip;
+}
 
-    // isotropic rescale to a robust span of init_scale x log10(n) * 3 * log2(gamma + 1), init_scale = umap-learn's
-    // init_scale_factor: eca-umap's default 0.15, umap-learn's 1. Neither Adam nor the 0.5 SGD moves a group that is
-    // out of contact with the rest, so a loosely tied group ends about where the start puts it: at umap-learn's size
-    // far out and in pieces (lymph node myeloid cells); at 0.15, next to the rest as in the 0.5 layout, whose
-    // [0, 10] box is about that size (docs/experiments.md, "More compact").
-    {
-        double mean[2] = {0, 0};
-        for (i64 i = 0; i < n; ++i) { mean[0] += xy[2 * i]; mean[1] += xy[2 * i + 1]; }
-        const float m0 = (float)(mean[0] / (double)n), m1 = (float)(mean[1] / (double)n);
-        for (i64 i = 0; i < n; ++i) { xy[2 * i] -= m0; xy[2 * i + 1] -= m1; }
-        double sp[2];
-        std::vector<double> v(n);
-        for (int d = 0; d < 2; ++d) {
-            for (i64 i = 0; i < n; ++i) v[i] = xy[2 * i + d];
-            auto q = [&](double qq) {
-                const double pos = qq * (double)(n - 1);
-                const size_t lo = (size_t)std::floor(pos);
-                std::nth_element(v.begin(), v.begin() + lo, v.end());
-                const double a = v[lo];
-                const double b = lo + 1 < (size_t)n ? *std::min_element(v.begin() + lo + 1, v.end()) : a;
-                const double t = pos - (double)lo, dd = b - a;
-                return t >= 0.5 ? b - dd * (1.0 - t) : a + dd * t;
-            };
-            const double hi = q(0.95), lo = q(0.05);
-            sp[d] = hi - lo;
-            if (sp[d] == 0.0) sp[d] = 1.0;
-        }
-        const double target = p.init_scale * std::log10((double)n) * 3.0 * std::log2(p.gamma + 1.0);
-        const float k = (float)(target / std::exp(0.5 * (std::log(sp[0]) + std::log(sp[1]))));
-        for (i64 i = 0; i < 2 * n; ++i) xy[i] *= k;
-    }
-
+LayoutParams layout_params(const UmapParams& p, int E) {
     LayoutParams lp;
     lp.a = p.a;
     lp.b = p.b;
@@ -190,16 +179,42 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
     lp.threads = p.threads;
     lp.kernel = p.kernel;
     lp.device = p.device;
-    t1 = clock_now();
-    optimize_layout(g, xy.data(), lp);
-    if (vb) {
-        char buf[96];
-        std::snprintf(buf, sizeof buf, "layout of %lld nodes, %lld edges, %d epochs", (long long)n,
-                      (long long)g.nnz(), E);
-        report(buf, t1);
-        report("total", t0);
-    }
+    return lp;
+}
 
+// isotropic rescale to a robust span of init_scale x log10(n) * 3 * log2(gamma + 1), init_scale = umap-learn's
+// init_scale_factor: eca-umap's default 0.15, umap-learn's 1. Neither Adam nor the 0.5 SGD moves a group that is
+// out of contact with the rest, so a loosely tied group ends about where the start puts it: at umap-learn's size
+// far out and in pieces (lymph node myeloid cells); at 0.15, next to the rest as in the 0.5 layout, whose
+// [0, 10] box is about that size (docs/experiments.md, "More compact").
+void scale_start(float* xy, i64 n, const UmapParams& p) {
+    double mean[2] = {0, 0};
+    for (i64 i = 0; i < n; ++i) { mean[0] += xy[2 * i]; mean[1] += xy[2 * i + 1]; }
+    const float m0 = (float)(mean[0] / (double)n), m1 = (float)(mean[1] / (double)n);
+    for (i64 i = 0; i < n; ++i) { xy[2 * i] -= m0; xy[2 * i + 1] -= m1; }
+    double sp[2];
+    std::vector<double> v(n);
+    for (int d = 0; d < 2; ++d) {
+        for (i64 i = 0; i < n; ++i) v[i] = xy[2 * i + d];
+        auto q = [&](double qq) {
+            const double pos = qq * (double)(n - 1);
+            const size_t lo = (size_t)std::floor(pos);
+            std::nth_element(v.begin(), v.begin() + lo, v.end());
+            const double a = v[lo];
+            const double b = lo + 1 < (size_t)n ? *std::min_element(v.begin() + lo + 1, v.end()) : a;
+            const double t = pos - (double)lo, dd = b - a;
+            return t >= 0.5 ? b - dd * (1.0 - t) : a + dd * t;
+        };
+        const double hi = q(0.95), lo = q(0.05);
+        sp[d] = hi - lo;
+        if (sp[d] == 0.0) sp[d] = 1.0;
+    }
+    const double target = p.init_scale * std::log10((double)n) * 3.0 * std::log2(p.gamma + 1.0);
+    const float k = (float)(target / std::exp(0.5 * (std::log(sp[0]) + std::log(sp[1]))));
+    for (i64 i = 0; i < 2 * n; ++i) xy[i] *= k;
+}
+
+void write_out(const float* xy, const char* isolated, i64 n, float* out) {
     for (i64 i = 0; i < n; ++i) {
         out[2 * i] = isolated[i] ? NAN : xy[2 * i];
         out[2 * i + 1] = isolated[i] ? NAN : xy[2 * i + 1];

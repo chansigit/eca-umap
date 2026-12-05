@@ -88,6 +88,18 @@ def fuzzy_graph(knn_indices, knn_dists, *, fix_self_nn=False, num_threads=1, dev
     non-negative.
     """
     num_threads = _count("num_threads", num_threads, 1)
+    if device not in ("cpu", "cuda"):
+        raise ValueError('device must be "cpu" or "cuda"')
+    knn_indices, knn_dists = _knn_table(knn_indices, knn_dists)
+    ptr, idx, w = _core.fuzzy_graph_csr(
+        knn_indices, knn_dists, bool(fix_self_nn), num_threads, 1 if device == "cuda" else 0
+    )
+    n = knn_indices.shape[0]
+    return sp.csr_matrix((w, idx, ptr), shape=(n, n))
+
+
+def _knn_table(knn_indices, knn_dists):
+    """The kNN table as contiguous int64 / float32 arrays, checked as fuzzy_graph's docstring says."""
     knn_indices = np.asarray(knn_indices)
     if not np.issubdtype(knn_indices.dtype, np.integer):
         raise TypeError("knn_indices must be an integer array")
@@ -107,12 +119,7 @@ def fuzzy_graph(knn_indices, knn_dists, *, fix_self_nn=False, num_threads=1, dev
     _finite(knn_dists, "knn_dists")
     if knn_dists.size and knn_dists.min() < 0:
         raise ValueError("knn_dists must be non-negative")
-    if device not in ("cpu", "cuda"):
-        raise ValueError('device must be "cpu" or "cuda"')
-    ptr, idx, w = _core.fuzzy_graph_csr(
-        knn_indices, knn_dists, bool(fix_self_nn), num_threads, 1 if device == "cuda" else 0
-    )
-    return sp.csr_matrix((w, idx, ptr), shape=(n, n))
+    return knn_indices, knn_dists
 
 
 def _anchor(data, seed):
@@ -190,8 +197,8 @@ def umap(
     thread gets the CPU set back afterwards. Unpinned threads are now and then stacked on one core, which makes a
     run several times slower. With fewer threads than CPUs nothing is pinned. Pass False to never pin.
 
-    device: "cpu", or "cuda" for the optimization on the current CUDA device (the graph and the initialization
-    are still computed on the CPU with num_threads).
+    device: "cpu", or "cuda" for the current CUDA device: from a kNN table the graph, the initialization and the
+    layout are computed there and the table goes up once; a given graph is copied up once. num_threads is not used.
     """
     if device not in ("cpu", "cuda"):
         raise ValueError('device must be "cpu" or "cuda"')
@@ -215,6 +222,30 @@ def umap(
     if graph is None:
         if knn_indices is None or knn_dists is None:
             raise ValueError("give graph, or knn_indices and knn_dists")
+        if device == "cuda":
+            knn_indices, knn_dists = _knn_table(knn_indices, knn_dists)
+            if knn_indices.shape[0] != n:
+                raise ValueError(f"the kNN table has {knn_indices.shape[0]} rows, data has {n}")
+            if n == 0:
+                return np.empty((0, 2), dtype=np.float32)
+            a, b = find_ab_params(spread, min_dist)
+            anchor, sample = _anchor(data, seed)
+            return _core.layout_knn(
+                knn_indices,
+                knn_dists,
+                bool(fix_self_nn),
+                anchor,
+                sample,
+                a,
+                b,
+                n_epochs,
+                repulsion_strength,
+                learning_rate,
+                nsr,
+                nsel,
+                int(seed) & 0xFFFFFFFFFFFFFFFF,
+                init_scale,
+            )
         graph = fuzzy_graph(
             knn_indices, knn_dists, fix_self_nn=fix_self_nn, num_threads=num_threads, device=device
         )
