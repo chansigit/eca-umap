@@ -1,0 +1,21 @@
+// Built without CUDA (no ECA_UMAP_CUDA at build time): the GPU entry points say so.
+#include <stdexcept>
+
+#include "../eca_umap.hpp"
+
+namespace eu {
+
+bool gpu_available(std::string* info) {
+    if (info) *info = "eca-umap was built without CUDA";
+    return false;
+}
+
+void gpu_optimize_layout(const Csr&, float*, const LayoutParams&) {
+    throw std::runtime_error("eca-umap was built without CUDA");
+}
+
+Csr gpu_fuzzy_graph(i64, int, const i64*, const float*, bool) {
+    throw std::runtime_error("eca-umap was built without CUDA");
+}
+
+}  // namespace eu

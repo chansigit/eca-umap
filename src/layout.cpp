@@ -285,6 +285,7 @@ void optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
     const i64 n = g.n, nnz = g.nnz();
     const int E = p.n_epochs;
     if (n == 0 || nnz == 0 || E < 2) return;  // epoch 0 never fires an edge
+    if (p.device == 1) return gpu_optimize_layout(g, xy, p);
     const float wmax = *std::max_element(g.w.begin(), g.w.end());
     std::vector<float> rbuf;
     const float* r = g.w.data();

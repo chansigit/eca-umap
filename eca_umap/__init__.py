@@ -13,7 +13,7 @@ import scipy.sparse as sp
 from . import _core
 
 __version__ = "0.1.0"
-__all__ = ["umap", "fuzzy_graph", "find_ab_params", "kernel_name"]
+__all__ = ["umap", "fuzzy_graph", "find_ab_params", "kernel_name", "gpu_info"]
 
 ANCHOR_SAMPLE = 16384
 
@@ -21,6 +21,11 @@ ANCHOR_SAMPLE = 16384
 def kernel_name():
     """The epoch kernel chosen for this CPU (ECA_UMAP_ARCH overrides it)."""
     return _core.kernel_name()
+
+
+def gpu_info():
+    """(available, the CUDA device's name or why there is none): what umap(device="cuda") would use."""
+    return _core.gpu_info()
 
 
 @lru_cache(maxsize=None)
@@ -39,7 +44,7 @@ def find_ab_params(spread=1.0, min_dist=0.1):
     return float(params[0]), float(params[1])
 
 
-def fuzzy_graph(knn_indices, knn_dists, *, fix_self_nn=False, num_threads=1):
+def fuzzy_graph(knn_indices, knn_dists, *, fix_self_nn=False, num_threads=1, device="cpu"):
     """umap-learn's fuzzy simplicial set of a kNN table, as a symmetric CSR matrix (float32).
 
     By umap-learn's convention each row of the table starts with the node itself. With fix_self_nn=True the
@@ -56,8 +61,10 @@ def fuzzy_graph(knn_indices, knn_dists, *, fix_self_nn=False, num_threads=1):
         raise ValueError("knn_indices must lie in [-1, n)")
     if not np.isfinite(knn_dists).all():
         raise ValueError("knn_dists must be finite")
+    if device not in ("cpu", "cuda"):
+        raise ValueError('device must be "cpu" or "cuda"')
     ptr, idx, w = _core.fuzzy_graph_csr(
-        knn_indices, knn_dists, bool(fix_self_nn), int(num_threads)
+        knn_indices, knn_dists, bool(fix_self_nn), int(num_threads), 1 if device == "cuda" else 0
     )
     return sp.csr_matrix((w, idx, ptr), shape=(n, n))
 
@@ -111,6 +118,7 @@ def umap(
     seed=0,
     num_threads=1,
     pin_threads=True,
+    device="cpu",
     _kernel=0,
 ):
     """UMAP layout (n x 2, float32) of `data` (n x d, d >= 2: PCA or batch-corrected coordinates).
@@ -128,7 +136,12 @@ def umap(
     num_threads=len(os.sched_getaffinity(0))), each thread runs on one of those CPUs during the call, and every
     thread gets the CPU set back afterwards. Unpinned threads are now and then stacked on one core, which makes a
     run several times slower. With fewer threads than CPUs nothing is pinned. Pass False to never pin.
+
+    device: "cpu", or "cuda" for the optimization on the current CUDA device (the graph and the initialization
+    are still computed on the CPU with num_threads).
     """
+    if device not in ("cpu", "cuda"):
+        raise ValueError('device must be "cpu" or "cuda"')
     data = np.asarray(data)
     if data.ndim != 2 or data.shape[1] < 2:
         raise ValueError("data must be an n x d array with d >= 2")
@@ -137,7 +150,7 @@ def umap(
         if knn_indices is None or knn_dists is None:
             raise ValueError("give graph, or knn_indices and knn_dists")
         graph = fuzzy_graph(
-            knn_indices, knn_dists, fix_self_nn=fix_self_nn, num_threads=num_threads
+            knn_indices, knn_dists, fix_self_nn=fix_self_nn, num_threads=num_threads, device=device
         )
     graph = sp.csr_matrix(graph)
     if graph.shape != (n, n):
@@ -170,4 +183,5 @@ def umap(
         int(_kernel),
         bool(pin_threads),
         float(init_scale),
+        1 if device == "cuda" else 0,
     )

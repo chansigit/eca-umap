@@ -4,6 +4,7 @@
 from libc.stdint cimport int32_t, int64_t, uint64_t
 from libc.string cimport memcpy
 from libcpp cimport bool as cbool
+from libcpp.string cimport string
 from libcpp.vector cimport vector
 
 import numpy as np
@@ -39,7 +40,7 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
         int n_epochs, nsr
         int64_t nsel
         uint64_t seed
-        int threads, kernel
+        int threads, kernel, device
         bint pin
 
     cdef cppclass Coarse:
@@ -52,6 +53,7 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
 
     Csr fuzzy_graph(int64_t n, int k, const int64_t* knn_idx, const float* knn_dist, cbool fix_self,
                     int threads) except +
+    Csr gpu_fuzzy_graph(int64_t n, int k, const int64_t* knn_idx, const float* knn_dist, cbool fix_self) except +
     void umap(int64_t n, const int64_t* ptr, const int32_t* idx, const float* w, const float* anchor,
               const int64_t* sample, int64_t m, const UmapParams& p, float* out) except +
     void optimize_layout(const Csr& g, float* xy, const LayoutParams& p) except +
@@ -64,6 +66,7 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
                          int32_t* negatives) except +
     vector[double] alpha_schedule(int n_epochs, double alpha0, cbool good_init) except +
     const char* epoch_kernel_name() except +
+    cbool gpu_available(string* info) except +
 
 
 cdef Csr to_csr(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w):
@@ -95,23 +98,33 @@ def kernel_name():
     return epoch_kernel_name().decode()
 
 
-def fuzzy_graph_csr(const int64_t[:, ::1] knn_idx, const float[:, ::1] knn_dist, bint fix_self, int threads):
+def gpu_info():
+    cdef string info
+    ok = gpu_available(&info)
+    return bool(ok), info.decode()
+
+
+def fuzzy_graph_csr(const int64_t[:, ::1] knn_idx, const float[:, ::1] knn_dist, bint fix_self, int threads,
+                    int device=0):
     cdef int64_t n = knn_idx.shape[0]
     cdef int k = knn_idx.shape[1]
     cdef Csr g
     with nogil:
-        g = fuzzy_graph(n, k, &knn_idx[0, 0], &knn_dist[0, 0], fix_self, threads)
+        if device == 1:
+            g = gpu_fuzzy_graph(n, k, &knn_idx[0, 0], &knn_dist[0, 0], fix_self)
+        else:
+            g = fuzzy_graph(n, k, &knn_idx[0, 0], &knn_dist[0, 0], fix_self, threads)
     return csr_arrays(g)
 
 
 def layout(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, const float[:, ::1] anchor,
            sample, double a, double b, int n_epochs, double gamma, double alpha0, int nsr, int64_t nsel,
-           uint64_t seed, int threads, int kernel, bint pin=True, double init_scale=0.15):
+           uint64_t seed, int threads, int kernel, bint pin=True, double init_scale=0.15, int device=0):
     cdef int64_t n = ptr.shape[0] - 1
     cdef UmapParams p
     p.a = a; p.b = b; p.gamma = gamma; p.alpha0 = alpha0; p.n_epochs = n_epochs; p.nsr = nsr; p.nsel = nsel
     p.init_scale = init_scale
-    p.seed = seed; p.threads = threads; p.kernel = kernel; p.pin = pin
+    p.seed = seed; p.threads = threads; p.kernel = kernel; p.pin = pin; p.device = device
     out = np.empty((n, 2), dtype=np.float32)
     cdef float[:, ::1] o = out
     cdef const int64_t[::1] s

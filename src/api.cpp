@@ -184,6 +184,7 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
     lp.seed = mix64(p.seed ^ 0x6d61696eULL);
     lp.threads = p.threads;
     lp.kernel = p.kernel;
+    lp.device = p.device;
     t1 = clock_now();
     optimize_layout(g, xy.data(), lp);
     if (vb) {

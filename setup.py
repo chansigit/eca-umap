@@ -21,6 +21,14 @@ KERNELS = {
 }
 
 
+# ECA_UMAP_CUDA=<CUDA toolkit>: build the GPU layout too (nvcc); without it src/cuda/stub.cpp says it is missing.
+# ECA_UMAP_CUDA_OBJ=<object>: src/cuda/layout.cu compiled beforehand (CUDA 12.8's headers do not compile against
+# glibc 2.41's math declarations, so the release builds compile it on a host with an older glibc).
+CUDA = os.environ.get("ECA_UMAP_CUDA", "")
+CUDA_OBJ = os.environ.get("ECA_UMAP_CUDA_OBJ", "")
+CUDA_ARCHS = os.environ.get("ECA_UMAP_CUDA_ARCHS", "60,70,75,80,86,89,90").split(",")
+
+
 class BuildExt(build_ext):
     def build_extension(self, ext):
         tmp = os.path.join(self.build_temp, "kernels")
@@ -34,6 +42,17 @@ class BuildExt(build_ext):
             objects += self.compiler.compile(
                 [src], output_dir=tmp, include_dirs=["src"],
                 extra_postargs=COMMON + flags + ["-ffp-contract=fast", "-fno-loop-unroll-and-jam"])
+        if CUDA_OBJ:
+            objects.append(CUDA_OBJ)
+        elif CUDA:
+            # the GPU layout (src/cuda/layout.cu) for every GPU generation from Pascal on, PTX for later ones; the
+            # CUDA runtime linked statically, so the module needs only the driver, and only when a GPU is used
+            obj = os.path.join(tmp, "cuda_layout.o")
+            gencode = [f"-gencode=arch=compute_{a},code=sm_{a}" for a in CUDA_ARCHS]
+            gencode.append(f"-gencode=arch=compute_{CUDA_ARCHS[-1]},code=compute_{CUDA_ARCHS[-1]}")
+            self.spawn([os.path.join(CUDA, "bin", "nvcc"), "-O3", "-std=c++17", "-Xcompiler", "-fPIC,-fvisibility=hidden",
+                        "-Isrc", *gencode, "-c", "src/cuda/all.cu", "-o", obj])
+            objects.append(obj)
         ext.extra_objects = objects
         super().build_extension(ext)
 
@@ -41,12 +60,12 @@ class BuildExt(build_ext):
 ext = Extension(
     "eca_umap._core",
     sources=["eca_umap/_core.pyx", "src/graph.cpp", "src/init.cpp", "src/layout.cpp", "src/api.cpp",
-             "src/dispatch.cpp"],
+             "src/dispatch.cpp"] + ([] if CUDA else ["src/cuda/stub.cpp"]),
     include_dirs=["src"],
-    depends=["src/eca_umap.hpp", "src/kernel.cpp"],
+    depends=["src/eca_umap.hpp", "src/kernel.cpp", "src/cuda/layout.cu", "src/cuda/graph.cu", "src/cuda/common.cuh", "src/cuda/all.cu"],
     language="c++",
     extra_compile_args=BASE,
-    extra_link_args=["-fopenmp"],
+    extra_link_args=["-fopenmp"] + ([f"-L{CUDA}/lib64", "-lcudart_static", "-ldl", "-lrt", "-lpthread"] if CUDA else []),
 )
 
 setup(ext_modules=cythonize([ext], compiler_directives={"language_level": "3"}), cmdclass={"build_ext": BuildExt})

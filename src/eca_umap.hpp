@@ -6,7 +6,15 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
+
+// Functions the CUDA kernels share with the CPU ones (src/cuda/) are host-device under nvcc.
+#ifdef __CUDACC__
+#define EU_HD __host__ __device__
+#else
+#define EU_HD
+#endif
 
 namespace eu {
 
@@ -33,33 +41,33 @@ struct CsrD {
 };
 
 // ---------------------------------------------------------------- hashing
-inline u64 mix64(u64 z) {
+EU_HD inline u64 mix64(u64 z) {
     z ^= z >> 30; z *= 0xbf58476d1ce4e5b9ULL;
     z ^= z >> 27; z *= 0x94d049bb133111ebULL;
     return z ^ (z >> 31);
 }
-inline u32 hash32(u32 x) {
+EU_HD inline u32 hash32(u32 x) {
     x ^= x >> 16; x *= 0x7feb352dU;
     x ^= x >> 15; x *= 0x846ca68bU;
     return x ^ (x >> 16);
 }
-inline u32 below(u32 h, u32 range) { return (u32)(((u64)h * range) >> 32); }
-inline double unit01(u64 h) { return (double)(h >> 11) * 0x1.0p-53; }
+EU_HD inline u32 below(u32 h, u32 range) { return (u32)(((u64)h * range) >> 32); }
+EU_HD inline double unit01(u64 h) { return (double)(h >> 11) * 0x1.0p-53; }
 // The q-th negative sample of row `row` in an epoch: a hash of the epoch salt, the row and q.
-inline u32 row_salt(u32 epoch_salt, i64 row) { return hash32((u32)row * 0x85ebca6bU ^ epoch_salt); }
-inline u32 neg_hash(u32 rsalt, u32 q) { return hash32(rsalt + q * 0x9e3779b9U); }
+EU_HD inline u32 row_salt(u32 epoch_salt, i64 row) { return hash32((u32)row * 0x85ebca6bU ^ epoch_salt); }
+EU_HD inline u32 neg_hash(u32 rsalt, u32 q) { return hash32(rsalt + q * 0x9e3779b9U); }
 
 // ---------------------------------------------------------------- edge schedule
 // umap-learn advances two counters per edge. In closed form: an edge with r = w / w_max fires in epoch n >= 1 when
 // floor(n r) steps up (the k-th time, k = floor(n r)); a firing then draws T(n) - T(p) negatives, p being the
 // edge's previous firing epoch and T(m) = max(0, floor(m r c) - 1), c = negative_sample_rate / 1.5. The two differ
 // only where floating-point rounding lands on an integer.
-inline int fire_count(float r, int n) { return (int)((float)n * r); }
-inline int neg_total(float rc, int m) {
+EU_HD inline int fire_count(float r, int n) { return (int)((float)n * r); }
+EU_HD inline int neg_total(float rc, int m) {
     const int t = (int)((float)m * rc) - 1;
     return t > 0 ? t : 0;
 }
-inline int negatives_closed(float r, float rc, int n, int k) {
+EU_HD inline int negatives_closed(float r, float rc, int n, int k) {
     // without branches, so that a vector loop can run it: p is the epoch of the (k-1)-th firing
     const int km = k - 1;
     int p = (int)std::ceil((float)km / r);
@@ -80,6 +88,7 @@ struct LayoutParams {
     u64 seed = 0;           // seed of this optimization's stream
     int threads = 1;
     int kernel = 0;         // 0: optimized; 1: reference (line-by-line port of umap-learn's kernel, for tests)
+    int device = 0;         // 0: the CPU; 1: the CUDA GPU (src/cuda/layout.cu)
 };
 // Adam layout of `xy` (n x 2, in place) on graph g (pruned, rows sorted).
 // ECA_UMAP_VERBOSE=1 prints phase times (wall and process CPU seconds) on stderr
@@ -96,6 +105,11 @@ Clock clock_now();
 void report(const char* what, const Clock& since);
 
 void optimize_layout(const Csr& g, float* xy, const LayoutParams& p);
+
+// The same optimization on the GPU (src/cuda/layout.cu; a build without CUDA throws). gpu_info: the device's name,
+// or why there is none.
+void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p);
+bool gpu_available(std::string* info);
 
 // Alpha schedule of umap-learn's Adam optimizer.
 std::vector<double> alpha_schedule(int n_epochs, double alpha0, bool good_init);
@@ -133,6 +147,8 @@ void procrustes(const float* anchor, const float* xy, i64 m, float rot[4]);
 // ---------------------------------------------------------------- fuzzy graph
 // From a kNN table (n x k). fix_self: the table has no self column; each row gets itself first (distance 0).
 Csr fuzzy_graph(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self, int threads);
+// The same on the GPU (src/cuda/graph.cu).
+Csr gpu_fuzzy_graph(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self);
 
 // ---------------------------------------------------------------- whole layout
 struct UmapParams {
@@ -145,6 +161,7 @@ struct UmapParams {
     int threads = 1;
     int kernel = 0;
     bool pin = true;  // pin the threads one per CPU of the caller's CPU set for the call (api.cpp, Pin)
+    int device = 0;   // 0: the CPU; 1: the CUDA GPU
 };
 // The layout of a symmetric fuzzy graph given as CSR (rows sorted, no duplicates). Writes n x 2 float32 to out;
 // nodes without any edge get NaN, as umap-learn's UMAP class does.
