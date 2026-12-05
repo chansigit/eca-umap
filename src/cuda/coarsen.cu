@@ -41,35 +41,67 @@ __global__ void unlabelled_kernel(i64 n, const i32* lab, char* flag, i32* iota) 
     iota[i] = (i32)i;
 }
 
-// The vote of candidate c: among its labelled neighbours, the label with the most weight (summed in row order, in
-// float32) if that reaches the threshold; on ties the label whose first neighbour comes last. A label's first
-// occurrence in the row sums the whole row for it (rows are short; hubs are labelled already).
-__global__ void vote_kernel(i64 nc, const i32* cand, const i64* ptr, const i32* idx, const float* w, const i32* lab,
-                            bool top, i32* res, int* newly) {
-    const i64 c = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= nc) return;
-    const i32 i = cand[c];
-    const i64 e0 = ptr[i], e1 = ptr[i + 1];
+// The threshold of a coarse level's vote: a share of the node's total weight (summed in row order in float64); it
+// does not change between iterations, so it is computed once.
+__global__ void threshold_kernel(i64 n, const i64* ptr, const float* w, double* thr) {
+    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
     double total = 0.0;
-    for (i64 e = e0; e < e1; ++e) total = __dadd_rn(total, (double)w[e]);
-    double best = top ? 1.0 : __dmul_rn(SHARE_GPU, total);
-    i32 pick = -1;
-    for (i64 e = e0; e < e1; ++e) {
-        const i32 l = lab[idx[e]];
+    for (i64 e = ptr[i]; e < ptr[i + 1]; ++e) total = __dadd_rn(total, (double)w[e]);
+    thr[i] = __dmul_rn(SHARE_GPU, total);
+}
+
+// The vote of candidate c, one warp: among its labelled neighbours, the label with the most weight (summed in row
+// order in float32) if that reaches the threshold (1 at the top level, thr[i] below); on ties the label whose first
+// neighbour comes last (the CPU's scan keeps the last of equal sums). Lane l takes the labels first met at row
+// positions l, l + 32, ...: their sums, then the warp's maximum of (sum, first position), which is unique, so the
+// result does not depend on which lane found what. A row of up to VCAP entries is read once into shared memory.
+constexpr int VCAP = 256;
+__global__ void vote_kernel(i64 nc, const i32* cand, const i64* ptr, const i32* idx, const float* w, const i32* lab,
+                            const double* thr, i32* res, int* newly) {
+    __shared__ i32 sl[TPB / 32][VCAP];
+    __shared__ float sw[TPB / 32][VCAP];
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const i64 c = ((i64)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (c >= nc) return;  // the whole warp
+    const i32 i = cand[c];
+    const i64 e0 = ptr[i], d = ptr[i + 1] - e0;
+    const bool sh = d <= VCAP;
+    if (sh) {
+        for (i64 k = lane; k < d; k += 32) {
+            sl[wid][k] = lab[idx[e0 + k]];
+            sw[wid][k] = w[e0 + k];
+        }
+        __syncwarp();
+    }
+    auto L = [&](i64 k) { return sh ? sl[wid][k] : lab[idx[e0 + k]]; };
+    auto W = [&](i64 k) { return sh ? sw[wid][k] : w[e0 + k]; };
+    const double floor = thr ? thr[i] : 1.0;
+    float bv = 0.0f;
+    long long bk = -1;
+    i32 bl = -1;
+    for (i64 k = lane; k < d; k += 32) {
+        const i32 l = L(k);
         if (l < 0) continue;
         bool seen = false;
-        for (i64 f = e0; f < e; ++f)
-            if (lab[idx[f]] == l) { seen = true; break; }
+        for (i64 f = 0; f < k && !seen; ++f) seen = L(f) == l;
         if (seen) continue;
         float v = 0.0f;
-        for (i64 f = e; f < e1; ++f)
-            if (lab[idx[f]] == l) v = __fadd_rn(v, w[f]);
-        const double vd = (double)v;
-        if (vd > best) { best = vd; pick = l; }
-        else if (vd == best) pick = l;
+        for (i64 f = k; f < d; ++f)
+            if (L(f) == l) v = __fadd_rn(v, W(f));
+        if ((double)v >= floor && (bk < 0 || v > bv || (v == bv && k > bk))) { bv = v; bk = k; bl = l; }
     }
-    res[c] = pick;
-    if (pick >= 0) atomicAdd(newly, 1);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const long long ok = __shfl_xor_sync(0xffffffffu, bk, o);
+        const i32 ol = __shfl_xor_sync(0xffffffffu, bl, o);
+        if (ok >= 0 && (bk < 0 || ov > bv || (ov == bv && ok > bk))) { bv = ov; bk = ok; bl = ol; }
+    }
+    if (lane == 0) {
+        res[c] = bl;
+        if (bl >= 0) atomicAdd(newly, 1);
+    }
 }
 
 __global__ void apply_kernel(i64 nc, const i32* cand, const i32* res, i32* lab) {
@@ -93,15 +125,46 @@ __global__ void clear_kernel(i64 m, const i32* list, char* mark) {
     if (t < m) mark[list[t]] = 0;
 }
 
-// The leftovers, one after the other in node order as on the CPU (a later one can take the label an earlier one got):
-// the first labelled neighbour found by a bounded depth-first walk, else a random part.
-__global__ void leftovers_kernel(i64 m, const i32* list, const i64* ptr, const i32* idx, i32* lab, i32* stack,
-                                 u64 seed, u32 num_labels, i64* counts) {
+// The leftovers. On the CPU they are taken one after the other in node order, each from the first labelled node a
+// bounded depth-first walk meets (else a random part), and a leftover sees the labels the earlier ones got: when
+// leftover i is taken, the labelled nodes are the non-leftovers and the leftovers before i. The same result in
+// parallel: (1) each leftover scans its own row (the walk's first step) for the first node labelled at its time: a
+// non-leftover gives its label, an earlier leftover j gives "j's label" (fin = -2 - j); a row with neither needs the
+// walk ("deep", fin = -1). (2) The deep ones walk in node order, one thread, as on the CPU. (3) The others follow
+// their chain of earlier leftovers (it ends at a label or at a deep one).
+__device__ __forceinline__ i32 leftover_label(i32 j, const char* left, const i32* lab, const i32* fin) {
+    if (!left[j]) return lab[j];
+    i32 v = fin[j];
+    while (v <= -2) {
+        j = -2 - v;
+        v = fin[j];
+    }
+    return v >= 0 ? v : lab[j];  // a deep one: walked already
+}
+
+__global__ void leftover_scan_kernel(i64 m, const i32* list, const i64* ptr, const i32* idx, const i32* lab,
+                                     const char* left, i32* fin, int* ndeep) {
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= m) return;
+    const i32 i = list[t];
+    i32 f = -1;
+    for (i64 e = ptr[i]; e < ptr[i + 1]; ++e) {
+        const i32 j = idx[e];
+        if (!left[j]) { f = lab[j]; break; }
+        if (j < i) { f = -2 - j; break; }
+    }
+    fin[i] = f;
+    if (f == -1) atomicAdd(ndeep, 1);
+}
+
+__global__ void leftover_walk_kernel(i64 m, const i32* list, const i64* ptr, const i32* idx, i32* lab,
+                                     const char* left, const i32* fin, i32* stack, u64 seed, u32 num_labels,
+                                     i64* rnd) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    i64 outl = 0, rnd = 0;
+    i64 r = 0;
     for (i64 t = 0; t < m; ++t) {
         const i32 i = list[t];
-        if (lab[i] >= 0) continue;
+        if (fin[i] != -1) continue;
         i64 sp = 0;
         stack[sp++] = i;
         bool found = false;
@@ -109,29 +172,42 @@ __global__ void leftovers_kernel(i64 m, const i32* list, const i64* ptr, const i
             const i32 cur = stack[--sp];
             for (i64 e = ptr[cur]; e < ptr[cur + 1]; ++e) {
                 const i32 j = idx[e];
-                if (lab[j] >= 0) { lab[i] = lab[j]; found = true; break; }
+                if (!left[j] || j < i) { lab[i] = leftover_label(j, left, lab, fin); found = true; break; }
                 stack[sp++] = j;
             }
         }
-        if (found) ++outl;
-        else { lab[i] = (i32)below((u32)mix64(seed ^ (u64)i), num_labels); ++rnd; }
+        if (!found) { lab[i] = (i32)below((u32)mix64(seed ^ (u64)i), num_labels); ++r; }
     }
-    counts[0] = outl;
-    counts[1] = rnd;
+    *rnd = r;
+}
+
+__global__ void leftover_resolve_kernel(i64 m, const i32* list, i32* lab, const char* left, const i32* fin) {
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= m) return;
+    const i32 i = list[t];
+    if (fin[i] != -1) lab[i] = leftover_label(i, left, lab, fin);
 }
 
 // summed weights: one (part P, part Q) key per edge, sorted (stably: equal keys keep node order, then row order,
 // the CPU's order), then the sums of equal keys
-template <class W>
-__global__ void pair_kernel(i64 n, const i64* ptr, const i32* idx, const W* w, const i32* lab, int qbits, u64* key,
-                            double* val) {
-    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const u64 P = (u64)lab[i];
-    for (i64 e = ptr[i]; e < ptr[i + 1]; ++e) {
-        key[e] = (P << qbits) | (u64)lab[idx[e]];
-        val[e] = (double)w[e];
+// the row holding entry e (rows of skewed lengths make per-row threads wait on the longest)
+__device__ __forceinline__ i64 row_of(const i64* ptr, i64 n, i64 e) {
+    i64 lo = 0, hi = n;  // ptr[lo] <= e < ptr[hi]
+    while (hi - lo > 1) {
+        const i64 mid = (lo + hi) >> 1;
+        if (ptr[mid] <= e) lo = mid;
+        else hi = mid;
     }
+    return lo;
+}
+
+template <class W>
+__global__ void pair_kernel(i64 m, i64 n, const i64* ptr, const i32* idx, const W* w, const i32* lab, int qbits,
+                            u64* key, double* val) {
+    const i64 e = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= m) return;
+    key[e] = ((u64)lab[row_of(ptr, n, e)] << qbits) | (u64)lab[idx[e]];
+    val[e] = (double)w[e];
 }
 
 // one run of equal keys summed in order from 0, as the CPU's acc[Q] += w: below the top level the weights are
@@ -163,28 +239,33 @@ __global__ void trans_count_kernel(i64 n, const i64* ptr, const i32* idx, const 
     cnt[P] = c;
 }
 
-__global__ void trans_fill_kernel(i64 n, const i64* ptr, const i32* idx, const double* w, const double* inv,
-                                  const i64* tptr, i32* tidx, float* tw) {
-    const i64 P = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (P >= n) return;
-    i64 o = tptr[P];
-    for (i64 e = ptr[P]; e < ptr[P + 1]; ++e) {
-        const i32 Q = idx[e];
-        if (Q == P) continue;
-        i64 lo = ptr[Q], hi = ptr[Q + 1];  // lower_bound of P in row Q
-        while (lo < hi) {
-            const i64 mid = (lo + hi) >> 1;
-            if (idx[mid] < (i32)P) lo = mid + 1;
-            else hi = mid;
-        }
-        const double sqp = (lo < ptr[Q + 1] && idx[lo] == (i32)P) ? w[lo] : 0.0;
-        const double d1 = __dmul_rn(inv[P], w[e]);
-        const double d2 = __dmul_rn(inv[Q], sqp);
-        double v = __dsub_rn(__dadd_rn(d1, d2), __dmul_rn(d1, d2));
-        v = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
-        tidx[o] = Q;
-        tw[o++] = (float)v;
+__device__ __forceinline__ i64 find_in_row(const i64* ptr, const i32* idx, i64 r, i32 c) {  // -1: absent
+    i64 lo = ptr[r], hi = ptr[r + 1];
+    while (lo < hi) {
+        const i64 mid = (lo + hi) >> 1;
+        if (idx[mid] < c) lo = mid + 1;
+        else hi = mid;
     }
+    return lo < ptr[r + 1] && idx[lo] == c ? lo : -1;
+}
+
+__global__ void trans_fill_kernel(i64 m, i64 n, const i64* ptr, const i32* idx, const double* w, const double* inv,
+                                  const i64* tptr, i32* tidx, float* tw) {
+    const i64 e = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= m) return;
+    const i64 P = row_of(ptr, n, e);
+    const i32 Q = idx[e];
+    if (Q == (i32)P) return;
+    // its place in row P of T: the diagonal, if there, is left out (rows are sorted)
+    const i64 o = tptr[P] + (e - ptr[P]) - (Q > (i32)P && find_in_row(ptr, idx, P, (i32)P) >= 0 ? 1 : 0);
+    const i64 f = find_in_row(ptr, idx, Q, (i32)P);
+    const double sqp = f >= 0 ? w[f] : 0.0;
+    const double d1 = __dmul_rn(inv[P], w[e]);
+    const double d2 = __dmul_rn(inv[Q], sqp);
+    double v = __dsub_rn(__dadd_rn(d1, d2), __dmul_rn(d1, d2));
+    v = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+    tidx[o] = Q;
+    tw[o] = (float)v;
 }
 
 int nbits(i64 n) {
@@ -242,6 +323,8 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed
     Dev<char> flag(n), mark(n);
     CK(cudaMemset(mark.p, 0, n));
     Dev<i32> cand(n), res(n);
+    Dev<double> thr(top ? 0 : n);
+    if (!top) threshold_kernel<<<blocks(n), TPB>>>(n, G.ptr.p, G.w.p, thr.p);
     Dev<int> cnt(1), newly(1);
     unlabelled_kernel<<<blocks(n), TPB>>>(n, lab.p, flag.p, iota.p);
     cub_call([&](void* t, size_t& b) {
@@ -254,7 +337,8 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed
     for (int it = 0; it < N_ITER_GPU && nc > 0; ++it) {
         ++C.iterations;
         CK(cudaMemset(newly.p, 0, sizeof(int)));
-        vote_kernel<<<blocks(nc), TPB>>>(nc, cand.p, G.ptr.p, G.idx.p, G.w.p, lab.p, top, res.p, newly.p);
+        vote_kernel<<<blocks(32 * (i64)nc), TPB>>>(nc, cand.p, G.ptr.p, G.idx.p, G.w.p, lab.p, top ? nullptr : thr.p,
+                                                   res.p, newly.p);
         apply_kernel<<<blocks(nc), TPB>>>(nc, cand.p, res.p, lab.p);
         mark_kernel<<<blocks(nc), TPB>>>(nc, cand.p, res.p, G.ptr.p, G.idx.p, lab.p, mark.p);
         int nw = 0;
@@ -277,21 +361,27 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed
         });
         int m = 0;
         cnt.to_host(&m, 1);
-        if (m) {
-            i64 maxdeg = 0;
-            {
-                std::vector<i64> hp(n + 1);
-                G.ptr.to_host(hp.data(), n + 1);
-                for (i64 i = 0; i < n; ++i) maxdeg = std::max(maxdeg, hp[i + 1] - hp[i]);
+        if (m) {  // flag: the leftovers
+            Dev<i32> fin(n);
+            CK(cudaMemset(newly.p, 0, sizeof(int)));
+            leftover_scan_kernel<<<blocks(m), TPB>>>(m, cand.p, G.ptr.p, G.idx.p, lab.p, flag.p, fin.p, newly.p);
+            int ndeep = 0;
+            newly.to_host(&ndeep, 1);
+            if (ndeep) {
+                i64 maxdeg = 0;
+                {
+                    std::vector<i64> hp(n + 1);
+                    G.ptr.to_host(hp.data(), n + 1);
+                    for (i64 i = 0; i < n; ++i) maxdeg = std::max(maxdeg, hp[i + 1] - hp[i]);
+                }
+                Dev<i32> stack((size_t)(101 * maxdeg + 1));
+                Dev<i64> rnd(1);
+                leftover_walk_kernel<<<1, 1>>>(m, cand.p, G.ptr.p, G.idx.p, lab.p, flag.p, fin.p, stack.p, seed,
+                                               (u32)std::max<i64>(parts, 1), rnd.p);
+                rnd.to_host(&C.random, 1);
             }
-            Dev<i32> stack((size_t)(101 * maxdeg + 1));
-            Dev<i64> counts(2);
-            leftovers_kernel<<<1, 1>>>(m, cand.p, G.ptr.p, G.idx.p, lab.p, stack.p, seed,
-                                       (u32)std::max<i64>(parts, 1), counts.p);
-            i64 hc[2];
-            counts.to_host(hc, 2);
-            C.outliers = hc[0];
-            C.random = hc[1];
+            leftover_resolve_kernel<<<blocks(m), TPB>>>(m, cand.p, lab.p, flag.p, fin.p);
+            C.outliers = m - C.random;
         }
     }
 
@@ -301,8 +391,8 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed
         const i64 m = top ? G.nnz : L->nnz;
         Dev<u64> key(m), key2(m);
         Dev<double> val(m), val2(m);
-        if (top) pair_kernel<<<blocks(n), TPB>>>(n, G.ptr.p, G.idx.p, G.w.p, lab.p, qbits, key.p, val.p);
-        else pair_kernel<<<blocks(n), TPB>>>(n, L->ptr.p, L->idx.p, L->w.p, lab.p, qbits, key.p, val.p);
+        if (top) pair_kernel<<<blocks(m), TPB>>>(m, n, G.ptr.p, G.idx.p, G.w.p, lab.p, qbits, key.p, val.p);
+        else pair_kernel<<<blocks(m), TPB>>>(m, n, L->ptr.p, L->idx.p, L->w.p, lab.p, qbits, key.p, val.p);
         cub_call([&](void* t, size_t& b) {
             return cub::DeviceRadixSort::SortPairs(t, b, key.p, key2.p, val.p, val2.p, (int)m, 0, 2 * qbits);
         });
@@ -342,8 +432,8 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed
         CK(cudaMemcpy(&C.T.nnz, C.T.ptr.p + parts, sizeof(i64), cudaMemcpyDeviceToHost));
         C.T.idx = Dev<i32>(C.T.nnz);
         C.T.w = Dev<float>(C.T.nnz);
-        trans_fill_kernel<<<blocks(parts), TPB>>>(parts, C.S.ptr.p, C.S.idx.p, C.S.w.p, inv.p, C.T.ptr.p, C.T.idx.p,
-                                                  C.T.w.p);
+        trans_fill_kernel<<<blocks(C.S.nnz), TPB>>>(C.S.nnz, parts, C.S.ptr.p, C.S.idx.p, C.S.w.p, inv.p, C.T.ptr.p,
+                                                    C.T.idx.p, C.T.w.p);
     }
     CK(cudaGetLastError());
     C.labels = std::move(lab);
