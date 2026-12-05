@@ -7,7 +7,6 @@
 #include <cub/device/device_run_length_encode.cuh>
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_select.cuh>
-#include <cuda/std/functional>
 
 #include <algorithm>
 #include <vector>
@@ -121,7 +120,8 @@ __global__ void leftovers_kernel(i64 m, const i32* list, const i64* ptr, const i
     counts[1] = rnd;
 }
 
-// summed weights: one (part P, part Q) key per edge, sorted, then the sums of equal keys
+// summed weights: one (part P, part Q) key per edge, sorted (stably: equal keys keep node order, then row order,
+// the CPU's order), then the sums of equal keys
 template <class W>
 __global__ void pair_kernel(i64 n, const i64* ptr, const i32* idx, const W* w, const i32* lab, int qbits, u64* key,
                             double* val) {
@@ -132,6 +132,16 @@ __global__ void pair_kernel(i64 n, const i64* ptr, const i32* idx, const W* w, c
         key[e] = (P << qbits) | (u64)lab[idx[e]];
         val[e] = (double)w[e];
     }
+}
+
+// one run of equal keys summed in order from 0, as the CPU's acc[Q] += w: below the top level the weights are
+// float64 sums themselves and their sum depends on the order
+__global__ void run_sum_kernel(i64 runs, const int* off, const int* len, const double* val, double* out) {
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= runs) return;
+    double s = 0.0;
+    for (int k = off[t], e = off[t] + len[t]; k < e; ++k) s = __dadd_rn(s, val[k]);
+    out[t] = s;
 }
 
 __global__ void split_kernel(i64 m, const u64* key, int qbits, i32* col, int* rowcnt) {
@@ -296,13 +306,14 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed
         cub_call([&](void* t, size_t& b) {
             return cub::DeviceRadixSort::SortPairs(t, b, key.p, key2.p, val.p, val2.p, (int)m, 0, 2 * qbits);
         });
-        Dev<int> nrun(1);
+        Dev<int> nrun(1), rlen(m), roff(m);
         cub_call([&](void* t, size_t& b) {
-            return cub::DeviceReduce::ReduceByKey(t, b, key2.p, key.p, val2.p, val.p, nrun.p, cuda::std::plus<>{},
-                                                  (int)m);
+            return cub::DeviceRunLengthEncode::Encode(t, b, key2.p, key.p, rlen.p, nrun.p, (int)m);
         });
         int ns = 0;
         nrun.to_host(&ns, 1);
+        cub_call([&](void* t, size_t& b) { return cub::DeviceScan::ExclusiveSum(t, b, rlen.p, roff.p, ns); });
+        run_sum_kernel<<<blocks(ns), TPB>>>(ns, roff.p, rlen.p, val2.p, val.p);
         C.S.n = parts;
         C.S.nnz = ns;
         C.S.ptr = Dev<i64>(parts + 1);

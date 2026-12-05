@@ -120,11 +120,11 @@ __global__ void epoch_kernel(Args A, int ep, const float2* __restrict__ xy, floa
     out[i] = make_float2(nx, ny);
 }
 
-// G lanes per node (G = 4, 8, 16 or 32: a group within a warp). The lanes read the row's edges G at a time
-// (coalesced), each lane computes the attraction of its firing edges, then the node's negatives are shared out the
-// same way (negative q to lane q mod G). Each lane sums its own terms in order; the group's first lane then takes the
-// sum by a fixed butterfly. The order of every addition is fixed by the node's data and G alone, the same on every
-// NVIDIA GPU.
+// G lanes per node (G = 4, 8, 16 or 32: a group within a warp). The lanes first read the row's firing ratios G at a
+// time (coalesced) and count the node's negatives; then in round c lane l computes the attraction of the row's edge
+// cG + l (if it fires) and the repulsion of the node's negative cG + l (the CPU's numbering), the two positions
+// fetched together. Each lane sums its own terms in order; the group's first lane then takes the sum by a fixed
+// butterfly. The order of every addition is fixed by the node's data and G alone, the same on every NVIDIA GPU.
 __device__ __forceinline__ void attraction(float2 p, float2 q, float a, float b, float att_k, float& fx, float& fy) {
     const float dx = p.x - q.x, dy = p.y - q.y;
     const float s = dx * dx + dy * dy;
@@ -145,34 +145,50 @@ __global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
     // no early return: every lane of the warp takes part in the shuffles below; a group past the end has no edges
     const bool valid = t / G < A.n;
     const i64 i = valid ? t / G : A.n - 1;
+    // loads that depend on nothing: issued first, so their latencies overlap (the kernel waits on memory, not on
+    // arithmetic: a node's work is a chain of dependent loads)
+    const i64 e0 = A.ptr[i], e1 = valid ? A.ptr[i + 1] : e0;
+    const float2 p = xy[i];
+    const float4 m0 = lane == 0 ? mv[i] : make_float4(0, 0, 0, 0);
+    const i32 rk = rank && lane == 0 ? rank[i] : 0;
     const Step S = A.steps[ep];
     const float K = A.scale ? (float)(*A.scale) * A.k0 : A.k0;
     const float nf = (float)ep, nf1 = (float)(ep - 1), rcn = A.c_neg;
     const float a = A.a, b = A.b;
-    const float2 p = xy[i];
-    float fx = 0.0f, fy = 0.0f;
+    // 1. the node's negatives this epoch: from the firing ratios alone (one coalesced read of the row)
     int Q = 0;
-    for (i64 e = A.ptr[i] + lane, end = valid ? A.ptr[i + 1] : 0; e < end; e += G) {
+    for (i64 e = e0 + lane; e < e1; e += G) {
         const float r = __ldg(A.r + e);
         const int k = (int)(nf * r);
-        if (k <= (int)(nf1 * r)) continue;
-        Q += negatives_closed(r, r * rcn, ep, k);
-        attraction(p, xy[__ldg(A.idx + e)], a, b, A.att_k, fx, fy);
+        if (k > (int)(nf1 * r)) Q += negatives_closed(r, r * rcn, ep, k);
     }
 #pragma unroll
     for (int o = G / 2; o; o >>= 1) Q += __shfl_xor_sync(0xffffffffu, Q, o, G);
-    if (Q) {
-        const u32 rs = row_salt(S.salt, i);
-        const u32 range = A.neg_range;
-        u32 base = 0;
-        if (rank) {
-            i64 st = (i64)rank[i] - (i64)(range / 2);
-            st = st < 0 ? 0 : (st > A.n - (i64)range ? A.n - (i64)range : st);
-            base = (u32)st;
+    const u32 rs = row_salt(S.salt, i);
+    const u32 range = A.neg_range;
+    u32 base = 0;
+    if (rank) {
+        i64 st = (i64)__shfl_sync(0xffffffffu, rk, 0, G) - (i64)(range / 2);
+        st = st < 0 ? 0 : (st > A.n - (i64)range ? A.n - (i64)range : st);
+        base = (u32)st;
+    }
+    // 2. round c: lane l takes the row's edge c*G + l (if it fires) and the node's negative c*G + l, both positions
+    // read before either is used, so the two gathers are in flight together
+    float fx = 0.0f, fy = 0.0f;
+    for (int c = lane; e0 + c < e1 || c < Q; c += G) {
+        const i64 e = e0 + c;
+        bool fire = false;
+        float2 q = p;
+        if (e < e1) {
+            const float r = __ldg(A.r + e);
+            fire = (int)(nf * r) > (int)(nf1 * r);
+            if (fire) q = xy[__ldg(A.idx + e)];
         }
-        for (int q = lane; q < Q; q += G) {
-            const i32 k = (i32)(base + below(neg_hash(rs, (u32)q), range));
-            const float2 o = neg_xy[k];
+        const bool neg = c < Q;
+        float2 o = p;
+        if (neg) o = neg_xy[(i32)(base + below(neg_hash(rs, (u32)c), range))];
+        if (fire) attraction(p, q, a, b, A.att_k, fx, fy);
+        if (neg) {
             const float dx = p.x - o.x, dy = p.y - o.y;
             const float s = dx * dx + dy * dy;
             const float ss = fmaxf(s, 1e-30f);
@@ -191,7 +207,7 @@ __global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
         fy += __shfl_xor_sync(0xffffffffu, fy, o, G);
     }
     if (lane || !valid) return;
-    float4 m = mv[i];
+    float4 m = m0;
     float nx = p.x, ny = p.y;
     if (fx != 0.0f) {
         m.x = A.b1 * m.x + (1.0f - A.b1) * fx;
@@ -336,10 +352,20 @@ void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
     const float wmax = *std::max_element(g.w.begin(), g.w.end());
     std::vector<float> r(nnz);
     for (i64 e = 0; e < nnz; ++e) r[e] = g.w[e] / wmax;
-    std::vector<i32> order(n);
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(),
-                     [&](i32 x, i32 y) { return g.ptr[x + 1] - g.ptr[x] > g.ptr[y + 1] - g.ptr[y]; });
+    // ECA_UMAP_CUDA_KERNEL=thread: one thread per node (the first version, for comparison); else G lanes per node,
+    // ECA_UMAP_CUDA_LANES = 4, 8, 16 or 32 (default 32) (experiments, 2026-12-04)
+    const char* kv = std::getenv("ECA_UMAP_CUDA_KERNEL");
+    const bool warp = !(kv && std::string(kv) == "thread");
+    const char* lv = std::getenv("ECA_UMAP_CUDA_LANES");
+    const int G = lv ? std::atoi(lv) : 32;
+    if (G != 4 && G != 8 && G != 16 && G != 32) throw std::invalid_argument("ECA_UMAP_CUDA_LANES must be 4, 8, 16 or 32");
+    std::vector<i32> order;  // the thread kernel's nodes by decreasing degree (its warps get alike work)
+    if (!warp) {
+        order.resize(n);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(),
+                         [&](i32 x, i32 y) { return g.ptr[x + 1] - g.ptr[x] > g.ptr[y + 1] - g.ptr[y]; });
+    }
 
     const bool small = n <= SMALL;
     const i64 R = p.nsel;
@@ -363,7 +389,7 @@ void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
     }
 
     Dev<i64> d_ptr(g.ptr.data(), n + 1);
-    Dev<i32> d_idx(g.idx.data(), nnz), d_order(order.data(), n);
+    Dev<i32> d_idx(g.idx.data(), nnz), d_order(order.data(), order.size());
     Dev<float> d_r(r.data(), nnz);
     Dev<Step> d_steps(steps.data(), E);
     Dev<float2> d_xy((const float2*)xy, n), d_out(n);
@@ -411,13 +437,6 @@ void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
     A.b2 = b2;
     A.neg_range = (u32)(window ? Reff : n);
 
-    // ECA_UMAP_CUDA_KERNEL=thread: one thread per node (the first version, for comparison); else G lanes per node,
-    // ECA_UMAP_CUDA_LANES = 4, 8, 16 or 32 (default 32) (experiments, 2026-12-04)
-    const char* kv = std::getenv("ECA_UMAP_CUDA_KERNEL");
-    const bool warp = !(kv && std::string(kv) == "thread");
-    const char* lv = std::getenv("ECA_UMAP_CUDA_LANES");
-    const int G = lv ? std::atoi(lv) : 32;
-    if (G != 4 && G != 8 && G != 16 && G != 32) throw std::invalid_argument("ECA_UMAP_CUDA_LANES must be 4, 8, 16 or 32");
     int ep_now = 0;
     auto launch = [&](auto kern, int lanes, const float2* c, float2* x) {
         kern<<<blocks((i64)lanes * n), TPB>>>(A, ep_now, c, x, d_mv.p, window ? d_sorted.p : c,
