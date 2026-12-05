@@ -1217,6 +1217,120 @@ objdump; run on the host with it: 10 functions of the newer kernels use newer in
   not per thread on demand.
 - `__version__` comes from importlib.metadata, so a stale dist-info earlier on `sys.path` would report its version.
 
+## GPU (CUDA), branch `gpu` (2026-12-04)
+
+The owner asked for the fastest GPU UMAP there is, with hand-written CUDA. Everything below is on branch `gpu`,
+which is not merged or released; run directory `$RUNS/eca-umap-20261203/gpu`.
+
+**Design.** `device="cuda"` keeps the algorithm and only changes where it runs.
+
+- **Layout.** Adam against a snapshot of the coordinates, as on the CPU: an epoch reads one buffer and writes the
+  other, with no atomics.
+  - A node's forces are summed in an order fixed by its data alone, so the result is the same at every launch.
+  - The negatives use the CPU's hash and numbering, so a node draws the same negatives on both.
+  - The per-epoch scalars and the adaptive scale of the hard negatives live on the device. The epoch loop has no
+    host synchronization.
+- **Graph and coarsening.** Both give the CPU's result.
+  - The coarsening is exactly equal to the CPU's: labels, summed weights and transition graph, compared on
+    lung_zoom, lymph and pansci_kidney, levels 1 and 2.
+  - The graph differs in at most 1 ulp of a weight, in 262 of 378k weights on lung_zoom. The cause is CUDA's
+    float64 `exp`, which is not glibc's.
+- **Not bit-equal to the CPU.** Only the summation order within a node differs, so the statistics are the same.
+  The GPU layout is bit-identical from run to run.
+- **Build.** nvcc 12.8 fails on trixie's glibc 2.41 headers, so `src/cuda/all.cu` is compiled on the host with
+  gcc 12.4 and `setup.py` links the object (`ECA_UMAP_CUDA_OBJ`).
+  - The CUDA runtime is linked statically, so the module imports without a driver and needs one only on the GPU.
+  - Architectures: sm 60 to 90, plus PTX 90.
+
+**Harness.** `gpu/dev_test.py`, run by `gpu/devjob.sh` through `gpu/submit.sh`, which copies the package to
+`snap/<tag>` first.
+
+- Each run is one `umap()` from the comparison's kNN table: graph, pruning, initialization and layout, with
+  `min_dist` 0.5.
+- Best of 3 after a warm-up. The node's 8 CPU threads are used.
+- Quality is measured by `bench/quality.py`.
+- cuML is measured by `gpu/prof_cuml.py`: `UMAP(precomputed_knn=...)`, default (hogwild) mode, on the same node.
+
+### Steps
+
+| step | what changed | lymph 1200 epochs | kidney 1200 | where |
+|---|---|---|---|---|
+| v1 | one thread per node, graph and initialization on the CPU | 1.47 s | 8.34 s | 2080 Ti |
+| v2 | one warp (32 lanes) per node: the row read coalesced, a fixed butterfly sum | 0.69 s (nsys run) | | 2080 Ti |
+| v4 | graph and coarsening on the GPU; lanes per node 4/8/16/32 | 0.27 s | 1.00 s | L40S |
+| v5 | negatives counted first, then each round's attraction partner and negative fetched together | 0.47 s | 2.19 s | 2080 Ti |
+
+- **v1 → v2.** The epoch kernel on lymph went from about 1 ms to 0.29 ms per epoch (nsys, 2080 Ti).
+  - One thread per node reads its row alone: uncoalesced, and a warp waits for its longest row.
+  - With a warp per node the row is read in one go.
+- **Lanes per node (v4, L40S).** The differences are small: lymph 1200 took 0.296 / 0.274 / 0.265 / 0.266 s
+  with 4 / 8 / 16 / 32 lanes, kidney 1.042 / 1.018 / 0.995 / 1.001 s. Eight lanes were slightly better than 32
+  on the 2080 Ti for lymph after v5 (0.472 against 0.521 s) and worse for kidney at 200 epochs (1.08 against
+  0.92 s). The default stays 32 until the ncu analysis.
+- **v4, where kidney's time goes (L40S, 8 lanes).**
+  - Initialization: 0.382 s. Of that, level 1 coarsening takes 0.100 s and level 2 0.104 s.
+  - Final upload: 0.052 s.
+  - Epochs: 0.426 s (0.355 ms each, hard negatives).
+- **v5 (2080 Ti, kidney, nsys).** The epoch kernel takes 1.14 ms per epoch, 74 % of the GPU time.
+  - Per epoch, kidney makes 3.1M attractions and about 10M repulsions: about 11.7G position fetches per second.
+  - lymph is at 12.6G per second (3.7M fetches in 0.29 ms).
+  - Both are far below the L2 bandwidth. The kernel waits on chains of dependent loads.
+
+### Against cuML (2080 Ti, same node, seconds from the kNN table)
+
+| data | cells | eca-umap 200 | cuML 25.12 200 | eca-umap 1200 | cuML 25.12 1200 | cuML 26.10 1200 |
+|---|---|---|---|---|---|---|
+| lung_zoom | 17,756 | 0.05 | 0.09 | 0.07 | 0.15 | 0.38 |
+| pbmc_cross | 67,573 | 0.20 | 0.20 | 0.34 | 0.41 | 1.18 |
+| lymph | 122,695 | 0.29 | 0.39 | 0.47 | 0.79 | 2.27 |
+| pansci_kidney | 438,842 | 0.92 | 3.93 | 2.19 | 5.29 | 13.9 |
+
+- The eca-umap column is v5. The cuML 25.12 times are from the v1 job, on another 2080 Ti node.
+- **cuML 26.10 is 2.6 to 2.9 times slower than 25.12 at 1200 epochs on this GPU, and slower at 200 too.** Why has
+  not been looked into.
+  - Its bundled cupy cannot JIT-compile its CUB kernels here: NVRTC fails with "incomplete type
+    `__nv_fp8_e8m0`" in cupy's CCCL headers. So only its total is measured, not its steps (`TOTAL_ONLY=1`).
+- **cuML 25.12's steps** (2080 Ti, kidney): `fuzzy_simplicial_set` 0.30 s. Spectral initialization plus 200
+  epochs: 3.25 s. Random initialization plus 200 epochs: 0.34 s. Its spectral initialization (Lanczos) is most of
+  its time on large data.
+
+### The coarsening on the GPU
+
+Each step of the CPU's coarsening has a parallel form with exactly the CPU's result:
+
+- **Hubs.** A stable radix sort of the float degrees' bits. Ties keep node order, as the CPU's
+  (degree, node) order does.
+- **Vote.** One warp per candidate, with its row in shared memory. Lane l takes the labels first met at
+  positions l, l + 32, ...
+  - Each label's sum is taken in row order in float32, as the CPU's `vote[l] +=`.
+  - The warp then takes the maximum of (sum, first position) among sums at the threshold or above. That pair is
+    unique, and it is the label the CPU's scan keeps: ties go to the later first occurrence.
+  - The threshold of coarse levels (a share of the row's float64 total) is computed once per level.
+- **Leftovers.** On the CPU a leftover sees the labels the earlier leftovers got, so the walk looks serial. The
+  GPU version has three steps:
+  1. Each leftover scans its own row for the first node labelled at its time: a non-leftover, or an earlier
+     leftover.
+  2. Rows with neither walk in one thread, in node order.
+  3. The others follow their chain of earlier leftovers.
+
+  Kidney level 1 has 49,178 leftovers. The single-thread walk took 52 ms on the 2080 Ti.
+- **Summed weights.** Each part pair's sum is taken in the CPU's order: a stable sort keeps node order, then row
+  order, and each run is summed in one thread. At the top level the weights are float32 and their float64 sum is
+  exact, but below it they are float64 sums themselves.
+  - With CUB's `ReduceByKey`, kidney level 2 differed from the CPU while lung, pbmc and lymph happened to match.
+- **Pair keys and transition weights.** One thread per entry, each finding its row by binary search. With one
+  thread per row, the warps waited on the longest rows (level-2 degrees go up to 11,686).
+
+| kidney, levels 1 + 2, 3 repeats, A30 MIG 1g slice | before | after |
+|---|---|---|
+| vote | 407 ms | 90 ms |
+| transition weights | 182 ms | 48 ms |
+| pair keys | 66 ms | 13 ms |
+
+**Bug found on the way.** A launch of zero blocks fails with "invalid configuration argument". That error stays
+pending, and the next CUB call returned it as "invalid device ordinal". The label propagation's last
+candidate list is often empty. `blocks()` now launches at least one block, and every kernel checks its bound.
+
 ## Open
 
 - **Epochs by convergence per run.** The epochs a set needs do not follow its size (pbmc_T 100, ts_spleen 1200 at
