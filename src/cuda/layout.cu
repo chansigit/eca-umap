@@ -3,18 +3,17 @@
 // moments, the per-epoch scalars, and for hard negatives the projection order and the adaptive scale. The epochs are
 // queued without a single synchronization with the host.
 //
-// One thread per node, against the coordinates of the epoch's start, as on the CPU: the result does not depend on
-// the launch configuration or on the order in which the nodes run. A node's forces are summed in one fixed order
-// (its firing edges in row order, then its negatives), so every GPU with the same build gives the same layout.
-// Nodes run in decreasing order of degree, so the threads of a warp have about the same amount of work.
+// G lanes per node (16 by default), against the coordinates of the epoch's start, as on the CPU: the result does not
+// depend on the order in which the nodes run. A node's forces are summed in one fixed order set by its data, G and
+// U (below): the same bits from run to run, and on every GPU tried (2080 Ti, V100, L40S, same build).
 #include <cuda_runtime.h>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_reduce.cuh>
+#include <cub/device/device_scan.cuh>
 
 #include <algorithm>
 #include <cstdlib>
 #include <cmath>
-#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -46,67 +45,47 @@ struct Step {          // per epoch, computed on the host once
 struct Args {
     i64 n;
     const i64* ptr;
-    const i32* idx;
-    const float* r;
-    const i32* order;          // nodes by decreasing degree
+    const float2* er;          // per entry: (neighbour's index as bits, w / w_max), one 8-byte load for both
     const Step* steps;
     const double* scale;       // adaptive negative scale (device), null: 1
     float c_neg, a, b, att_k, k0, ig, igg, gi, gcap, b1, b2;
     u32 neg_range;
+    i64 heavy_cut;             // rows with more entries go to epoch_heavy_kernel
 };
 
-__global__ void epoch_kernel(Args A, int ep, const float2* __restrict__ xy, float2* __restrict__ out,
-                             float4* __restrict__ mv, const float2* __restrict__ neg_xy, const i32* __restrict__ rank) {
-    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= A.n) return;
-    const i32 i = A.order[t];
-    const Step S = A.steps[ep];
-    const float K = A.scale ? (float)(*A.scale) * A.k0 : A.k0;
-    const float nf = (float)ep, nf1 = (float)(ep - 1), rcn = A.c_neg;
-    const float a = A.a, b = A.b;
-    const float2 p = xy[i];
-    float fx = 0.0f, fy = 0.0f;
-    int Q = 0;
-    for (i64 e = A.ptr[i], end = A.ptr[i + 1]; e < end; ++e) {
-        const float r = __ldg(A.r + e);
-        const int k = (int)(nf * r);
-        if (k <= (int)(nf1 * r)) continue;
-        Q += negatives_closed(r, r * rcn, ep, k);
-        const float2 q = xy[__ldg(A.idx + e)];
-        const float dx = p.x - q.x, dy = p.y - q.y;
-        const float s = dx * dx + dy * dy;
-        const float ss = fmaxf(s, 1e-30f);
-        const float sb = __powf(ss, b);
-        float g = __fdividef(A.att_k * sb, ss * (a * sb + 1.0f));
-        g = s > 0.0f ? g : 0.0f;
-        fx += g * dx;
-        fy += g * dy;
-    }
-    if (Q) {
-        const u32 rs = row_salt(S.salt, i);
-        const u32 range = A.neg_range;
-        u32 base = 0;
-        if (rank) {
-            i64 st = (i64)rank[i] - (i64)(range / 2);
-            st = st < 0 ? 0 : (st > A.n - (i64)range ? A.n - (i64)range : st);
-            base = (u32)st;
-        }
-        for (int q = 0; q < Q; ++q) {
-            const i32 k = (i32)(base + below(neg_hash(rs, (u32)q), range));
-            const float2 o = neg_xy[k];
-            const float dx = p.x - o.x, dy = p.y - o.y;
-            const float s = dx * dx + dy * dy;
-            const float ss = fmaxf(s, 1e-30f);
-            const float sb = __powf(ss, b);
-            const float g = __fdividef(K, (ss + 0.001f) * (a * sb + 1.0f));
-            const float u2 = g * (g * (ss * A.igg));
-            float f = u2 <= TANH_C2 ? A.gi * g * tanh_over_u(u2) : A.gcap * rsqrtf(ss);
-            f = s > 0.0f ? f : 0.0f;
-            fx += f * dx;
-            fy += f * dy;
-        }
-    }
-    float4 m = mv[i];
+// G lanes per node (G = 8, 16 or 32: a group within a warp). The lanes first read the row's firing ratios G at a
+// time (coalesced) and count the node's negatives; then in round c lane l computes the attraction of the row's edge
+// cG + l (if it fires) and the repulsion of the node's negative cG + l (the CPU's numbering), the two positions
+// fetched together. Each lane sums its own terms in order; the group's first lane then takes the sum by a fixed
+// butterfly.
+__device__ __forceinline__ void attraction(float2 p, float2 q, float a, float b, float att_k, float& fx, float& fy) {
+    const float dx = p.x - q.x, dy = p.y - q.y;
+    const float s = dx * dx + dy * dy;
+    const float ss = fmaxf(s, 1e-30f);
+    const float sb = __powf(ss, b);
+    float g = __fdividef(att_k * sb, ss * (a * sb + 1.0f));
+    g = s > 0.0f ? g : 0.0f;
+    fx += g * dx;
+    fy += g * dy;
+}
+
+__device__ __forceinline__ void repulsion(float2 p, float2 o, float a, float b, float K, const Args& A, float& fx,
+                                          float& fy) {
+    const float dx = p.x - o.x, dy = p.y - o.y;
+    const float s = dx * dx + dy * dy;
+    const float ss = fmaxf(s, 1e-30f);
+    const float sb = __powf(ss, b);
+    const float g = __fdividef(K, (ss + 0.001f) * (a * sb + 1.0f));
+    const float u2 = g * (g * (ss * A.igg));
+    float f = u2 <= TANH_C2 ? A.gi * g * tanh_over_u(u2) : A.gcap * rsqrtf(ss);
+    f = s > 0.0f ? f : 0.0f;
+    fx += f * dx;
+    fy += f * dy;
+}
+
+// the Adam step of node i from its summed force
+__device__ __forceinline__ void adam_store(const Args& A, const Step& S, i64 i, float2 p, float4 m, float fx, float fy,
+                                           float4* mv, float2* out) {
     float nx = p.x, ny = p.y;
     if (fx != 0.0f) {
         m.x = A.b1 * m.x + (1.0f - A.b1) * fx;
@@ -122,26 +101,15 @@ __global__ void epoch_kernel(Args A, int ep, const float2* __restrict__ xy, floa
     out[i] = make_float2(nx, ny);
 }
 
-// G lanes per node (G = 4, 8, 16 or 32: a group within a warp). The lanes first read the row's firing ratios G at a
-// time (coalesced) and count the node's negatives; then in round c lane l computes the attraction of the row's edge
-// cG + l (if it fires) and the repulsion of the node's negative cG + l (the CPU's numbering), the two positions
-// fetched together. Each lane sums its own terms in order; the group's first lane then takes the sum by a fixed
-// butterfly. The order of every addition is fixed by the node's data and G alone, the same on every NVIDIA GPU.
-__device__ __forceinline__ void attraction(float2 p, float2 q, float a, float b, float att_k, float& fx, float& fy) {
-    const float dx = p.x - q.x, dy = p.y - q.y;
-    const float s = dx * dx + dy * dy;
-    const float ss = fmaxf(s, 1e-30f);
-    const float sb = __powf(ss, b);
-    float g = __fdividef(att_k * sb, ss * (a * sb + 1.0f));
-    g = s > 0.0f ? g : 0.0f;
-    fx += g * dx;
-    fy += g * dy;
-}
-
-template <int G>
-__global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy, float2* __restrict__ out,
-                                  float4* __restrict__ mv, const float2* __restrict__ neg_xy,
-                                  const i32* __restrict__ rank) {
+//
+// U rounds per step: every position the step needs is fetched before the first term is computed, so a lane has up
+// to 2U gathers in flight (ncu, V100: half the cycles wait on them). The terms are added round by round; U changes
+// how the compiler fuses multiplies and adds, so each U has its own bits (the same on every GPU tried).
+template <int G, int U>
+__global__ void __launch_bounds__(TPB) epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
+                                                               float2* __restrict__ out, float4* __restrict__ mv,
+                                                               const float2* __restrict__ neg_xy,
+                                                               const i32* __restrict__ rank) {
     const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
     const int lane = threadIdx.x & (G - 1);
     // no early return: every lane of the warp takes part in the shuffles below; a group past the end has no edges
@@ -149,7 +117,9 @@ __global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
     const i64 i = valid ? t / G : A.n - 1;
     // loads that depend on nothing: issued first, so their latencies overlap (the kernel waits on memory, not on
     // arithmetic: a node's work is a chain of dependent loads)
-    const i64 e0 = A.ptr[i], e1 = valid ? A.ptr[i + 1] : e0;
+    const i64 e0 = A.ptr[i], e1r = valid ? A.ptr[i + 1] : e0;
+    const bool mine = e1r - e0 <= A.heavy_cut;  // longer rows: epoch_heavy_kernel
+    const i64 e1 = mine ? e1r : e0;
     const float2 p = xy[i];
     const float4 m0 = lane == 0 ? mv[i] : make_float4(0, 0, 0, 0);
     const i32 rk = rank && lane == 0 ? rank[i] : 0;
@@ -160,7 +130,7 @@ __global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
     // 1. the node's negatives this epoch: from the firing ratios alone (one coalesced read of the row)
     int Q = 0;
     for (i64 e = e0 + lane; e < e1; e += G) {
-        const float r = __ldg(A.r + e);
+        const float r = __ldg(A.er + e).y;
         const int k = (int)(nf * r);
         if (k > (int)(nf1 * r)) Q += negatives_closed(r, r * rcn, ep, k);
     }
@@ -177,30 +147,28 @@ __global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
     // 2. round c: lane l takes the row's edge c*G + l (if it fires) and the node's negative c*G + l, both positions
     // read before either is used, so the two gathers are in flight together
     float fx = 0.0f, fy = 0.0f;
-    for (int c = lane; e0 + c < e1 || c < Q; c += G) {
-        const i64 e = e0 + c;
-        bool fire = false;
-        float2 q = p;
-        if (e < e1) {
-            const float r = __ldg(A.r + e);
-            fire = (int)(nf * r) > (int)(nf1 * r);
-            if (fire) q = xy[__ldg(A.idx + e)];
+    for (int c0 = lane; e0 + c0 < e1 || c0 < Q; c0 += G * U) {
+        float2 q[U], o[U];
+        bool fire[U], neg[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int c = c0 + u * G;
+            const i64 e = e0 + c;
+            fire[u] = false;
+            q[u] = p;
+            if (e < e1) {
+                const float2 x = __ldg(A.er + e);
+                fire[u] = (int)(nf * x.y) > (int)(nf1 * x.y);
+                if (fire[u]) q[u] = xy[__float_as_int(x.x)];
+            }
+            neg[u] = c < Q;
+            o[u] = p;
+            if (neg[u]) o[u] = neg_xy[(i32)(base + below(neg_hash(rs, (u32)c), range))];
         }
-        const bool neg = c < Q;
-        float2 o = p;
-        if (neg) o = neg_xy[(i32)(base + below(neg_hash(rs, (u32)c), range))];
-        if (fire) attraction(p, q, a, b, A.att_k, fx, fy);
-        if (neg) {
-            const float dx = p.x - o.x, dy = p.y - o.y;
-            const float s = dx * dx + dy * dy;
-            const float ss = fmaxf(s, 1e-30f);
-            const float sb = __powf(ss, b);
-            const float g = __fdividef(K, (ss + 0.001f) * (a * sb + 1.0f));
-            const float u2 = g * (g * (ss * A.igg));
-            float f = u2 <= TANH_C2 ? A.gi * g * tanh_over_u(u2) : A.gcap * rsqrtf(ss);
-            f = s > 0.0f ? f : 0.0f;
-            fx += f * dx;
-            fy += f * dy;
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+        if (fire[u]) attraction(p, q[u], a, b, A.att_k, fx, fy);
+        if (neg[u]) repulsion(p, o[u], a, b, K, A, fx, fy);
         }
     }
 #pragma unroll
@@ -208,130 +176,85 @@ __global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
         fx += __shfl_xor_sync(0xffffffffu, fx, o, G);
         fy += __shfl_xor_sync(0xffffffffu, fy, o, G);
     }
-    if (lane || !valid) return;
-    float4 m = m0;
-    float nx = p.x, ny = p.y;
-    if (fx != 0.0f) {
-        m.x = A.b1 * m.x + (1.0f - A.b1) * fx;
-        m.z = A.b2 * m.z + (1.0f - A.b2) * (fx * fx);
-        nx = p.x + S.alpha * (m.x * S.ibc1) / (sqrtf(m.z * S.ibc2) + 1e-4f);
-    }
-    if (fy != 0.0f) {
-        m.y = A.b1 * m.y + (1.0f - A.b1) * fy;
-        m.w = A.b2 * m.w + (1.0f - A.b2) * (fy * fy);
-        ny = p.y + S.alpha * (m.y * S.ibc1) / (sqrtf(m.w * S.ibc2) + 1e-4f);
-    }
-    mv[i] = m;
-    out[i] = make_float2(nx, ny);
+    if (lane || !valid || !mine) return;
+    adam_store(A, S, i, p, m0, fx, fy, mv, out);
 }
 
-// G lanes per node, its terms packed into the lanes (ncu on a V100, 2026-12-04: epoch_warp_kernel issues each
-// round's attraction and repulsion one after the other, each on only the lanes that have one, 15 of 32 lanes active
-// on average). One loop over the row, G entries per round: the round's firing edges go to its first lanes (row
-// order, through a slot in shared memory), the next negatives to the lanes left; the negatives of the row's rounds
-// so far are counted as they come, and those still due after the row are taken G at a time. Every lane computes one
-// term per round with the same instructions for both kinds (one power, one division; the repulsion's clip by
-// selection), so a round costs one term's instructions, not two. Each term is computed as in epoch_warp_kernel;
-// the sums run in a fixed order set by the node's data and G.
-template <int G>
-__global__ void __launch_bounds__(TPB) epoch_pack_kernel(Args A, int ep, const float2* __restrict__ xy,
-                                                         float2* __restrict__ out, float4* __restrict__ mv,
-                                                         const float2* __restrict__ neg_xy,
-                                                         const i32* __restrict__ rank) {
-    __shared__ i32 slot[TPB];
-    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    const int lane = threadIdx.x & (G - 1);
-    const int gb = threadIdx.x - lane;                            // the group's first thread in the block
-    const int wb = (threadIdx.x & 31) - lane;                     // its first lane in the warp
-    const unsigned gmask = G == 32 ? 0xffffffffu : ((1u << G) - 1u) << wb;
-    const bool valid = t / G < A.n;
-    const i64 i = valid ? t / G : A.n - 1;
-    const i64 e0 = A.ptr[i], e1 = valid ? A.ptr[i + 1] : e0;
+// Rows longer than A.heavy_cut: one block of TPB threads per node (epoch_warp_kernel skips them). Coarse levels of
+// the initialization have a few parts with thousands of entries (kidney level 2: up to 11,686); with 16 lanes the
+// warp holding one ran hundreds of rounds after the rest of the grid had finished (level 2 took 0.9 ms an epoch for
+// 27k parts, level 1 0.34 ms for 110k). Thread t takes entry t, t + TPB, ... and negative t, t + TPB, ...; the
+// block sums by a fixed tree in shared memory.
+__global__ void __launch_bounds__(TPB) epoch_heavy_kernel(Args A, int ep, const i32* __restrict__ heavy,
+                                                          const float2* __restrict__ xy, float2* __restrict__ out,
+                                                          float4* __restrict__ mv, const float2* __restrict__ neg_xy,
+                                                          const i32* __restrict__ rank) {
+    __shared__ float sx[TPB], sy[TPB];
+    __shared__ int sq[TPB];
+    const int t = threadIdx.x;
+    const i64 i = heavy[blockIdx.x];
+    const i64 e0 = A.ptr[i], e1 = A.ptr[i + 1];
     const float2 p = xy[i];
-    const float4 m0 = lane == 0 ? mv[i] : make_float4(0, 0, 0, 0);
-    const i32 rk = rank && lane == 0 ? rank[i] : 0;
     const Step S = A.steps[ep];
     const float K = A.scale ? (float)(*A.scale) * A.k0 : A.k0;
     const float nf = (float)ep, nf1 = (float)(ep - 1), rcn = A.c_neg;
     const float a = A.a, b = A.b;
+    int q = 0;
+    for (i64 e = e0 + t; e < e1; e += TPB) {
+        const float r = __ldg(A.er + e).y;
+        const int k = (int)(nf * r);
+        if (k > (int)(nf1 * r)) q += negatives_closed(r, r * rcn, ep, k);
+    }
+    sq[t] = q;
+    __syncthreads();
+    for (int o = TPB / 2; o; o >>= 1) {
+        if (t < o) sq[t] += sq[t + o];
+        __syncthreads();
+    }
+    const int Q = sq[0];
     const u32 rs = row_salt(S.salt, i);
     const u32 range = A.neg_range;
     u32 base = 0;
     if (rank) {
-        i64 st = (i64)__shfl_sync(0xffffffffu, rk, 0, G) - (i64)(range / 2);
+        i64 st = (i64)rank[i] - (i64)(range / 2);
         st = st < 0 ? 0 : (st > A.n - (i64)range ? A.n - (i64)range : st);
         base = (u32)st;
     }
     float fx = 0.0f, fy = 0.0f;
-    // one term: the attraction of q, or (neg) the repulsion of q; q == p (an idle lane) adds nothing
-    auto term = [&](float2 q, bool neg) {
-        const float dx = p.x - q.x, dy = p.y - q.y;
-        const float s = dx * dx + dy * dy;
-        const float ss = fmaxf(s, 1e-30f);
-        const float sb = __powf(ss, b);
-        const float den = a * sb + 1.0f;
-        const float g = __fdividef(neg ? K : A.att_k * sb, (neg ? ss + 0.001f : ss) * den);
-        const float u2 = g * (g * (ss * A.igg));
-        const float rep = u2 <= TANH_C2 ? A.gi * g * tanh_over_u(u2) : A.gcap * rsqrtf(ss);
-        float f = neg ? rep : g;
-        f = s > 0.0f ? f : 0.0f;
-        fx += f * dx;
-        fy += f * dy;
-    };
-    u32 Q = 0, qn = 0;  // negatives due so far, negatives handed out so far (the same on the group's lanes)
-    for (i64 c0 = e0; c0 < e1; c0 += G) {
-        const i64 e = c0 + lane;
+    for (i64 c = t; e0 + c < e1 || c < Q; c += TPB) {
+        const i64 e = e0 + c;
+        float2 qp = p, o = p;
         bool fire = false;
-        int nq = 0;
         if (e < e1) {
-            const float r = __ldg(A.r + e);
-            const int k = (int)(nf * r);
-            fire = k > (int)(nf1 * r);
-            if (fire) nq = negatives_closed(r, r * rcn, ep, k);
+            const float2 x = __ldg(A.er + e);
+            fire = (int)(nf * x.y) > (int)(nf1 * x.y);
+            if (fire) qp = xy[__float_as_int(x.x)];
         }
-        const unsigned m = (__ballot_sync(gmask, fire) >> wb) & (G == 32 ? 0xffffffffu : (1u << G) - 1u);
-        if (fire) slot[gb + __popc(m & ((1u << lane) - 1u))] = __ldg(A.idx + e);
-#pragma unroll
-        for (int o = G / 2; o; o >>= 1) nq += __shfl_xor_sync(gmask, nq, o, G);
-        Q += (u32)nq;
-        __syncwarp(gmask);
-        const int f = __popc(m);
-        const u32 qi = qn + (u32)(lane - f);
-        float2 q = p;
-        bool neg = false;
-        if (lane < f) q = xy[slot[gb + lane]];
-        else if (qi < Q) { q = neg_xy[(i32)(base + below(neg_hash(rs, qi), range))]; neg = true; }
-        __syncwarp(gmask);
-        term(q, neg);
-        const u32 left = Q - qn, room = (u32)(G - f);
-        qn += left < room ? left : room;
+        const bool neg = c < Q;
+        if (neg) o = neg_xy[(i32)(base + below(neg_hash(rs, (u32)c), range))];
+        if (fire) attraction(p, qp, a, b, A.att_k, fx, fy);
+        if (neg) repulsion(p, o, a, b, K, A, fx, fy);
     }
-    for (; qn < Q; qn += G) {
-        const u32 qi = qn + (u32)lane;
-        float2 q = p;
-        if (qi < Q) q = neg_xy[(i32)(base + below(neg_hash(rs, qi), range))];
-        term(q, true);
+    sx[t] = fx;
+    sy[t] = fy;
+    __syncthreads();
+    for (int o = TPB / 2; o; o >>= 1) {
+        if (t < o) {
+            sx[t] += sx[t + o];
+            sy[t] += sy[t + o];
+        }
+        __syncthreads();
     }
-#pragma unroll
-    for (int o = G / 2; o; o >>= 1) {
-        fx += __shfl_xor_sync(0xffffffffu, fx, o, G);
-        fy += __shfl_xor_sync(0xffffffffu, fy, o, G);
-    }
-    if (lane || !valid) return;
-    float4 m = m0;
-    float nx = p.x, ny = p.y;
-    if (fx != 0.0f) {
-        m.x = A.b1 * m.x + (1.0f - A.b1) * fx;
-        m.z = A.b2 * m.z + (1.0f - A.b2) * (fx * fx);
-        nx = p.x + S.alpha * (m.x * S.ibc1) / (sqrtf(m.z * S.ibc2) + 1e-4f);
-    }
-    if (fy != 0.0f) {
-        m.y = A.b1 * m.y + (1.0f - A.b1) * fy;
-        m.w = A.b2 * m.w + (1.0f - A.b2) * (fy * fy);
-        ny = p.y + S.alpha * (m.y * S.ibc1) / (sqrtf(m.w * S.ibc2) + 1e-4f);
-    }
-    mv[i] = m;
-    out[i] = make_float2(nx, ny);
+    if (t == 0) adam_store(A, S, i, p, mv[i], sx[0], sy[0], mv, out);
+}
+
+__global__ void heavy_flag_kernel(i64 n, const i64* ptr, i64 cut, int* flag) {
+    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) flag[i] = ptr[i + 1] - ptr[i] > cut;
+}
+__global__ void heavy_list_kernel(i64 n, const int* flag, const int* pos, i32* heavy) {
+    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && flag[i]) heavy[pos[i]] = (i32)i;
 }
 
 // ---------------------------------------------------------------- hard negatives: the projection order
@@ -359,8 +282,8 @@ __global__ void scatter_kernel(i64 n, const i32* order, const float2* xy, i32* r
     sorted[r] = xy[i];
 }
 
-// umap-learn's _sample_negative_force_ratio (layout.cpp's force_ratio), 128 sources in one block, then the scale's
-// update on thread 0. state[0]: scale, state[1]: ratio anchor (-1 until the first sample), state[2]: prior.
+// umap-learn's _sample_negative_force_ratio (layout.cpp's force_ratio): 128 sources, then the scale's update.
+// state[0]: scale, state[1]: ratio anchor (-1 until the first sample), state[2]: prior.
 __device__ void fr_force(const float2* xy, i32 src, i32 cand, double a, double b, double gamma, double f[2]) {
     const double d0 = (double)(xy[src].x - xy[cand].x), d1 = (double)(xy[src].y - xy[cand].y);
     const double d2 = (double)((float)d0 * (float)d0 + (float)d1 * (float)d1);
@@ -372,45 +295,60 @@ __device__ void fr_force(const float2* xy, i32 src, i32 cand, double a, double b
 }
 __device__ i64 fr_pick(u64 h, i64 range) { return (i64)__umul64hi(h, (u64)range); }
 
-__global__ void force_ratio_kernel(i64 n, i64 R, const float2* xy, const i32* order, const Step* steps, int ep,
-                                   double a, double b, double gamma, double* state) {
-    __shared__ double lr[128];
-    __shared__ int ok[128];
-    const int s = threadIdx.x;
+// The 128 sources each in a block of one thread (fr_sample_kernel; their float64 powers ran 0.33 ms an epoch on one
+// 2080 Ti SM as one block), then the quantiles and the update in one block (fr_update_kernel). Each source's sums
+// are the code they were, so the scale is the same to the bit.
+__global__ void fr_sample_kernel(i64 n, i64 R, const float2* xy, const i32* order, const Step* steps, int ep,
+                                 double a, double b, double gamma, double* lr, int* ok) {
+    const int s = blockIdx.x;
     const i64 S = n < 128 ? n : 128;
     ok[s] = 0;
-    if (s < S) {
-        const u64 salt = steps[ep].fr_salt;
-        const u64 h = mix64(salt + 0x9e3779b97f4a7c15ULL * (u64)(s + 1));
-        const i64 sr = fr_pick(h, n);
-        const i32 src = order[sr];
-        i64 start = sr - R / 2;
-        start = start < 0 ? 0 : (start > n - R ? n - R : start);
-        double g[2] = {0, 0}, l[2] = {0, 0};
-        for (int t = 0; t < 5; ++t) {
-            fr_force(xy, src, order[fr_pick(mix64(h ^ (0x51ed27ULL * (u64)(t + 1))), n)], a, b, gamma, g);
-            fr_force(xy, src, order[start + fr_pick(mix64(h ^ (0xa24baedULL * (u64)(t + 1))), R)], a, b, gamma, l);
-        }
-        const double gn = hypot(g[0], g[1]), ln = hypot(l[0], l[1]);
-        if (gn > 0.0 && ln > 0.0) {
-            lr[s] = log(gn) - log(ln);
-            ok[s] = 1;
-        }
+    if (s >= S) return;
+    const u64 salt = steps[ep].fr_salt;
+    const u64 h = mix64(salt + 0x9e3779b97f4a7c15ULL * (u64)(s + 1));
+    const i64 sr = fr_pick(h, n);
+    const i32 src = order[sr];
+    i64 start = sr - R / 2;
+    start = start < 0 ? 0 : (start > n - R ? n - R : start);
+    double g[2] = {0, 0}, l[2] = {0, 0};
+    for (int t = 0; t < 5; ++t) {
+        fr_force(xy, src, order[fr_pick(mix64(h ^ (0x51ed27ULL * (u64)(t + 1))), n)], a, b, gamma, g);
+        fr_force(xy, src, order[start + fr_pick(mix64(h ^ (0xa24baedULL * (u64)(t + 1))), R)], a, b, gamma, l);
+    }
+    const double gn = hypot(g[0], g[1]), ln = hypot(l[0], l[1]);
+    if (gn > 0.0 && ln > 0.0) {
+        lr[s] = log(gn) - log(ln);
+        ok[s] = 1;
+    }
+}
+
+__global__ void fr_update_kernel(const double* lr, const int* ok, double* state) {
+    __shared__ double v[128];
+    __shared__ int okk[128];
+    __shared__ int m;
+    const int s = threadIdx.x;
+    okk[s] = ok[s];
+    __syncthreads();
+    // the sample's values in increasing order, ties by source (the insertion sort's order)
+    if (okk[s]) {
+        const double y = lr[s];
+        int r = 0;
+        for (int t = 0; t < 128; ++t)
+            if (okk[t] && t != s) {
+                const double z = lr[t];
+                r += z < y || (z == y && t < s);
+            }
+        v[r] = y;
+    }
+    if (s == 0) {
+        int c = 0;
+        for (int t = 0; t < 128; ++t) c += okk[t];
+        m = c;
     }
     __syncthreads();
     if (s != 0) return;
-    double v[128];
-    int m = 0;
-    for (int t = 0; t < S; ++t)
-        if (ok[t]) v[m++] = lr[t];
     double fr = 1.0;
     if (m) {
-        for (int x = 1; x < m; ++x) {  // insertion sort of at most 128 values
-            const double y = v[x];
-            int z = x - 1;
-            while (z >= 0 && v[z] > y) { v[z + 1] = v[z]; --z; }
-            v[z + 1] = y;
-        }
         auto quantile = [&](double q) {
             const double pos = q * (double)(m - 1);
             const int lo = (int)floor(pos);
@@ -455,9 +393,9 @@ bool gpu_available(std::string* info) {
     return true;
 }
 
-__global__ void ratio_kernel(i64 m, const float* w, const float* wmax, float* r) {
+__global__ void ratio_kernel(i64 m, const i32* idx, const float* w, const float* wmax, float2* er) {
     const i64 e = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (e < m) r[e] = __fdiv_rn(w[e], *wmax);  // as the CPU's w / w_max
+    if (e < m) er[e] = make_float2(__int_as_float(idx[e]), __fdiv_rn(w[e], *wmax));  // as the CPU's w / w_max
 }
 
 void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
@@ -472,33 +410,21 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     if (n == 0 || nnz == 0 || E < 2) return;  // epoch 0 never fires an edge
     const bool vb = verbose();
     Clock t0 = clock_now();
-    Dev<float> d_r(nnz), d_wmax(1);
+    Dev<float2> d_er(nnz);
+    Dev<float> d_wmax(1);
     {
         size_t tb = 0;
         CK(cub::DeviceReduce::Max(nullptr, tb, g.w.p, d_wmax.p, (int)nnz));
         Dev<char> tmp(tb);
         CK(cub::DeviceReduce::Max(tmp.p, tb, g.w.p, d_wmax.p, (int)nnz));
     }
-    ratio_kernel<<<blocks(nnz), TPB>>>(nnz, g.w.p, d_wmax.p, d_r.p);
-    // ECA_UMAP_CUDA_KERNEL=thread: one thread per node (the first version, for comparison); else G lanes per node,
-    // ECA_UMAP_CUDA_LANES = 4, 8, 16 or 32 (default 32) (experiments, 2026-12-04)
-    // ECA_UMAP_CUDA_KERNEL=pack: epoch_pack_kernel (G lanes per node, terms packed into the lanes)
-    const char* kv = std::getenv("ECA_UMAP_CUDA_KERNEL");
-    const bool warp = !(kv && std::string(kv) == "thread");
-    const bool pack = kv && std::string(kv) == "pack";
+    ratio_kernel<<<blocks(nnz), TPB>>>(nnz, g.idx.p, g.w.p, d_wmax.p, d_er.p);
+    // ECA_UMAP_CUDA_LANES = 8, 16 or 32 lanes per node, ECA_UMAP_CUDA_UNROLL = 1 or 2 rounds per step (experiments;
+    // 16 and 2 were the fastest or within 3 % of it on a 2080 Ti, a V100 and an L40S, 2026-12-04)
     const char* lv = std::getenv("ECA_UMAP_CUDA_LANES");
-    const int G = lv ? std::atoi(lv) : 32;
-    if (G != 4 && G != 8 && G != 16 && G != 32) throw std::invalid_argument("ECA_UMAP_CUDA_LANES must be 4, 8, 16 or 32");
-    std::vector<i32> order;  // the thread kernel's nodes by decreasing degree (its warps get alike work)
-    if (!warp) {
-        std::vector<i64> hp(n + 1);
-        g.ptr.to_host(hp.data(), n + 1);
-        order.resize(n);
-        std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(),
-                         [&](i32 x, i32 y) { return hp[x + 1] - hp[x] > hp[y + 1] - hp[y]; });
-    }
-
+    const int G = lv ? std::atoi(lv) : 16;
+    const char* uv = std::getenv("ECA_UMAP_CUDA_UNROLL");
+    const int U = uv ? std::atoi(uv) : 2;
     const bool small = n <= SMALL;
     const i64 R = p.nsel;
     const bool window = !small && R < n;
@@ -520,7 +446,6 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
         S.fr_salt = mix64(es ^ 0xada9ULL);
     }
 
-    Dev<i32> d_order(order.data(), order.size());
     Dev<Step> d_steps(steps.data(), E);
     Dev<float2> d_xy((const float2*)xy, n), d_out(n);
     Dev<float4> d_mv(n);
@@ -535,6 +460,8 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     Dev<u32> d_bucket(window ? n : 0), d_bucket2(window ? n : 0);
     Dev<i32> d_iota(window ? n : 0), d_porder(window ? n : 0), d_rank(window ? n : 0);
     Dev<float2> d_sorted(window ? n : 0);
+    Dev<double> d_lr(window ? 128 : 0);
+    Dev<int> d_ok(window ? 128 : 0);
     size_t tmp_sort = 0, tmp_min = 0, tmp_max = 0;
     if (window) {
         CK(cub::DeviceRadixSort::SortPairs(nullptr, tmp_sort, d_bucket.p, d_bucket2.p, d_iota.p, d_porder.p, (int)n,
@@ -549,9 +476,7 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     Args A;
     A.n = n;
     A.ptr = g.ptr.p;
-    A.idx = g.idx.p;
-    A.r = d_r.p;
-    A.order = d_order.p;
+    A.er = d_er.p;
     A.steps = d_steps.p;
     A.scale = small ? nullptr : d_state.p;
     A.c_neg = (float)(p.nsr / 1.5);
@@ -566,6 +491,25 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     A.b1 = b1;
     A.b2 = b2;
     A.neg_range = (u32)(window ? Reff : n);
+    // rows above HEAVY entries get a block each (none in a kNN graph's top level, a few in coarse levels)
+    constexpr i64 HEAVY = 256;
+    A.heavy_cut = HEAVY;
+    Dev<i32> d_heavy;
+    int n_heavy = 0;
+    {
+        Dev<int> flag(n), pos(n);
+        heavy_flag_kernel<<<blocks(n), TPB>>>(n, g.ptr.p, HEAVY, flag.p);
+        size_t tb = 0;
+        CK(cub::DeviceScan::ExclusiveSum(nullptr, tb, flag.p, pos.p, (int)n));
+        Dev<char> tmp(std::max<size_t>(tb, 1));
+        CK(cub::DeviceScan::ExclusiveSum(tmp.p, tb, flag.p, pos.p, (int)n));
+        int last[2];
+        CK(cudaMemcpy(&last[0], pos.p + n - 1, sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&last[1], flag.p + n - 1, sizeof(int), cudaMemcpyDeviceToHost));
+        n_heavy = last[0] + last[1];
+        d_heavy = Dev<i32>(n_heavy);
+        if (n_heavy) heavy_list_kernel<<<blocks(n), TPB>>>(n, flag.p, pos.p, d_heavy.p);
+    }
 
     int ep_now = 0;
     auto launch = [&](auto kern, int lanes, const float2* c, float2* x) {
@@ -585,28 +529,24 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
             CK(cub::DeviceRadixSort::SortPairs(d_tmp.p, t, d_bucket.p, d_bucket2.p, d_iota.p, d_porder.p, (int)n, 0,
                                                bits));
             scatter_kernel<<<blocks(n), TPB>>>(n, d_porder.p, cur, d_rank.p, d_sorted.p);
-            if (p.adapt && ep >= 10 && ep <= E / 2 && ep % 10 == 0)
-                force_ratio_kernel<<<1, 128>>>(n, Reff, cur, d_porder.p, d_steps.p, ep, p.a, p.b, p.gamma, d_state.p);
+            if (p.adapt && ep >= 10 && ep <= E / 2 && ep % 10 == 0) {
+                fr_sample_kernel<<<128, 1>>>(n, Reff, cur, d_porder.p, d_steps.p, ep, p.a, p.b, p.gamma, d_lr.p, d_ok.p);
+                fr_update_kernel<<<1, 128>>>(d_lr.p, d_ok.p, d_state.p);
+            }
         }
         ep_now = ep;
-        if (pack) {
-            if (G == 32) launch(epoch_pack_kernel<32>, 32, cur, nxt);
-            else if (G == 16) launch(epoch_pack_kernel<16>, 16, cur, nxt);
-            else if (G == 8) launch(epoch_pack_kernel<8>, 8, cur, nxt);
-            else launch(epoch_pack_kernel<4>, 4, cur, nxt);
-        } else if (warp) {
-            if (G == 32) launch(epoch_warp_kernel<32>, 32, cur, nxt);
-            else if (G == 16) launch(epoch_warp_kernel<16>, 16, cur, nxt);
-            else if (G == 8) launch(epoch_warp_kernel<8>, 8, cur, nxt);
-            else launch(epoch_warp_kernel<4>, 4, cur, nxt);
-        } else
-            epoch_kernel<<<blocks(n), TPB>>>(A, ep, cur, nxt, d_mv.p, window ? d_sorted.p : cur,
-                                             window ? d_rank.p : nullptr);
+#define EU_K(g, u) if (G == g && U == u) launch(epoch_warp_kernel<g, u>, g, cur, nxt); else
+        EU_K(16, 2) EU_K(16, 1) EU_K(32, 2) EU_K(32, 1) EU_K(8, 2) EU_K(8, 1)
+        throw std::invalid_argument("ECA_UMAP_CUDA_LANES must be 8, 16 or 32 and ECA_UMAP_CUDA_UNROLL 1 or 2");
+#undef EU_K
+        if (n_heavy)
+            epoch_heavy_kernel<<<n_heavy, TPB>>>(A, ep, d_heavy.p, cur, nxt, d_mv.p, window ? d_sorted.p : cur,
+                                                 window ? d_rank.p : nullptr);
         std::swap(cur, nxt);
     }
     CK(cudaGetLastError());
     CK(cudaMemcpy(xy, cur, n * sizeof(float2), cudaMemcpyDeviceToHost));
-    if (vb) report(warp ? ("cuda epochs (" + std::to_string(G) + (pack ? " packed" : "") + " lanes per node)").c_str() : "cuda epochs (thread per node)", t1);
+    if (vb) report(("cuda epochs (" + std::to_string(G) + " lanes per node, " + std::to_string(U) + " rounds per step, " + std::to_string(n_heavy) + " heavy rows)").c_str(), t1);
 }
 
 }  // namespace eu

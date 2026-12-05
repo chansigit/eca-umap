@@ -92,7 +92,13 @@ EU_HD inline int neg_total(float rc, int m) {
 EU_HD inline int negatives_closed(float r, float rc, int n, int k) {
     // without branches, so that a vector loop can run it: p is the epoch of the (k-1)-th firing
     const int km = k - 1;
+#ifdef __CUDA_ARCH__
+    // the fast division (2 ulp) instead of CUDA's IEEE one: the estimate may move by one where km / r lies within
+    // rounding of an integer, and the two corrections below bring it back to the same epoch
+    int p = (int)ceilf(__fdividef((float)km, r));
+#else
     int p = (int)std::ceil((float)km / r);
+#endif
     const int inc = fire_count(r, p) < km;
     const int dec = (inc == 0) & (p > 1) & (fire_count(r, p - 1) >= km);
     p += inc - dec;

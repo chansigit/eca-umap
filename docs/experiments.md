@@ -1259,6 +1259,9 @@ which is not merged or released; run directory `$RUNS/eca-umap-20261203/gpu`.
 | v2 | one warp (32 lanes) per node: the row read coalesced, a fixed butterfly sum | 0.69 s (nsys run) | | 2080 Ti |
 | v4 | graph and coarsening on the GPU; lanes per node 4/8/16/32 | 0.27 s | 1.00 s | L40S |
 | v5 | negatives counted first, then each round's attraction partner and negative fetched together | 0.47 s | 2.19 s | 2080 Ti |
+| v6 | coarsening: parallel leftovers, a warp per vote, one thread per entry for pair keys and transition weights | 0.42 s | 2.13 s | 2080 Ti |
+| v7 | the whole `umap()` on the device from the kNN table (graph, pruning, every level, layout); same bits as v6 | 0.364 s | 1.838 s | 2080 Ti |
+| v7, 16 lanes | the same, 16 lanes per node | 0.317 s | 1.827 s | 2080 Ti |
 
 - **v1 → v2.** The epoch kernel on lymph went from about 1 ms to 0.29 ms per epoch (nsys, 2080 Ti).
   - One thread per node reads its row alone: uncoalesced, and a warp waits for its longest row.
@@ -1275,17 +1278,138 @@ which is not merged or released; run directory `$RUNS/eca-umap-20261203/gpu`.
   - Per epoch, kidney makes 3.1M attractions and about 10M repulsions: about 11.7G position fetches per second.
   - lymph is at 12.6G per second (3.7M fetches in 0.29 ms).
   - Both are far below the L2 bandwidth. The kernel waits on chains of dependent loads.
+- **v6 (2080 Ti, 32 lanes; 8 lanes in parentheses), seconds from the kNN table.** lung_zoom 0.050 / 0.074 at 200 /
+  1200 epochs, pbmc_cross 0.143 (0.147) / 0.261 (0.266), lymph 0.189 / 0.420 (0.383), kidney 0.835 (0.859) /
+  2.125 (2.208). Coarsening level 1, CPU 8 threads against GPU: kidney 0.32 against 0.12 s, lymph 0.053 against
+  0.025 s.
+- **v7: nothing changes in the results.** `init.cpp`'s `level()` was split into steps that both paths share, and
+  `src/cuda/umap.cu` runs the levels with the graph on the device. Checked on an A30 slice at 200 epochs, lung_zoom
+  and pbmc_cross: the CPU layouts are bit-identical to 0.1.1, the GPU layouts to v6's, run twice, and the same with
+  `fuzzy_graph(device="cuda")` given as `graph`. What stays on the host: each level's part anchors, the base case
+  (at most 1024 nodes), the centring and rotation (from the expanded n x 2) and the start's rescale.
+- **The epoch kernel is limited by instruction issue, not by memory** (Nsight Compute on a V100, one mid-run epoch,
+  v6, 32 lanes).
+  - lymph: 230 us, SM throughput 69.8 %, memory 31.8 %. kidney: 962 us, SM 61 %, DRAM 31.6 %.
+  - Issued warps per scheduler per cycle: 0.72 (lymph), 0.62 (kidney).
+  - On average 15.4 of a warp's 32 threads are not predicated off; ncu estimates 36 % from that alone. A round
+    computes the attraction (on the lanes whose edge fires) and then the repulsion (on the lanes with a negative):
+    each branch is issued for the whole warp.
+  - 44 registers per thread: theoretical occupancy 62.5 %, achieved about 50 %. Scoreboard (memory) stalls are
+    33 % of the cycles.
+  - 8 lanes per node is worse on both counts (issue 0.60 / 0.45, more stalls).
+- **v7 on a 2080 Ti** (sh03-12n04, job 54773876, seconds from the kNN table, 200 / 1200 epochs; 32 lanes, 16 in
+  parentheses): lung_zoom 0.038 / 0.074 (0.035 / 0.054), pbmc_cross 0.098 / 0.228 (0.096 / 0.209), lymph 0.134 /
+  0.364 (0.129 / 0.317), kidney 0.553 / 1.838 (0.581 / 1.827). Against v6 the fixed part shrank most: kidney at 200
+  epochs 0.835 -> 0.553 s. 8 lanes: kidney 0.659 / 2.014, lymph 0.135 / 0.328. Quality metrics as v6's.
+- **Rejected: the node's terms packed into its lanes** (`epoch_pack_kernel`, commit df0399f, removed after). One
+  loop over the row, G entries a round; the round's firing edges go to the first lanes through a shared-memory
+  slot (ballot + popcount), the next negatives to the lanes left, counted as the row goes; every lane computes one
+  term with the same instructions for both kinds (one power, one division, the clip by selection). Each term is
+  computed as before, only the order of the sums changes.
+  - 2080 Ti, 1200 epochs: kidney 1.888 s (32 lanes) / 1.985 s (16) against 1.838 / 1.827; lymph 0.373 / 0.367
+    against 0.364 / 0.317. No gain anywhere.
+  - V100 ncu: active threads per warp up from 15.4 to 18.9 (lymph), the lymph epoch 227 against 230 us. On kidney
+    the issue rate fell from 0.62 to 0.56, and waits on L1TEX (gathers) took half the cycles (5.9 -> 7.0 cycles per
+    issued instruction): each lane now fetches one position per round, behind a ballot and a shared-memory slot,
+    so the latency the saved instructions were hiding is exposed.
+  - The lesson: the kernel is bound by issue and by gather latency together. Fewer instructions help only if the
+    gathers in flight do not drop.
+- **v9: two knobs on the warp kernel, swept on three GPUs** (jobs 54780588 / 54780590 / 54780594: 2080 Ti
+  sh03-12n04, V100 sh02-16n05, L40S sh04-07n11).
+  - **U**: rounds per step. A lane fetches every position of U rounds before computing any term, so it has up to
+    2U gathers in flight.
+  - **MINB**: the blocks per SM that `__launch_bounds__` must allow. MINB 6 caps registers at 40, MINB 8 at 32.
+    Turing allows only 1024 threads per SM, so MINB does nothing there (already full occupancy at 44 registers).
+
+  Seconds at 1200 epochs (G-U-MINB):
+
+  | GPU | config | lung_zoom | pbmc_cross | lymph | kidney |
+  |---|---|---|---|---|---|
+  | 2080 Ti | 16-1-1 | 0.057 | 0.208 | 0.315 | 1.831 |
+  | 2080 Ti | 16-2-1 | 0.071 | 0.203 | 0.310 | 1.788 |
+  | 2080 Ti | 16-4-1 | 0.056 | 0.211 | 0.321 | 1.770 |
+  | 2080 Ti | 32-1-1 | 0.064 | 0.225 | 0.364 | 1.840 |
+  | 2080 Ti | 8-2-1 | 0.059 | 0.218 | 0.310 | 1.960 |
+  | V100 | 16-1-1 | 0.062 | 0.211 | 0.306 | 1.497 |
+  | V100 | 16-2-1 | 0.062 | 0.203 | 0.301 | 1.452 |
+  | V100 | 16-1-6 | 0.061 | 0.197 | 0.289 | 1.577 |
+  | V100 | 16-1-8 | 0.086 | 0.267 | 0.433 | 2.692 |
+  | V100 | 32-1-1 | 0.064 | 0.219 | 0.345 | 1.565 |
+  | L40S | 16-1-1 | 0.039 | 0.103 | 0.143 | 0.666 |
+  | L40S | 16-2-1 | 0.040 | 0.102 | 0.143 | 0.659 |
+  | L40S | 32-1-1 | 0.038 | 0.099 | 0.151 | 0.694 |
+  | L40S | 8-2-1 | 0.042 | 0.124 | 0.154 | 0.708 |
+
+  - U = 2 gains 2 to 3 %. U = 4 helps kidney on the 2080 Ti a little more and hurts elsewhere (56 registers).
+  - MINB 6 helps the smaller sets on the V100 (lymph -6 %) and slows kidney (+5 %). MINB 8 (32 registers, no
+    spills) is far slower: the compiler keeps fewer loads in flight.
+  - **Same bits on every GPU.** For each configuration the three GPUs give bit-identical layouts (lymph, kidney;
+    16-1-1 on all four sets). MINB keeps the bits. U changes them: the compiler fuses multiplies and adds
+    differently in the unrolled loop. Each U has its own bits, the same on all three GPUs.
+  - **Chosen:** 16 lanes, U = 2, no MINB: the fastest or within 3 % of it everywhere except lung_zoom on the
+    2080 Ti, where 0.071 s against 0.056 is one noisy best-of-3. The thread-per-node kernel, G = 4 and MINB are
+    removed (kept in git history).
+- **Why the kernel is slow (V100, ncu full set, kidney, 16 lanes, 844 us per epoch).**
+  - No pipe is near its limit: FMA 38.5 %, XU (special functions) 31.9 %, ALU 31 %, branch 28.5 %, LSU 10.5 %.
+    DRAM is at 38.6 %.
+  - Issue slots are busy 51 % of the time. Each instruction waits about 15 cycles: 7.9 on global loads (long
+    scoreboard), 2.4 on fixed-latency dependencies.
+  - Occupancy is 46 % of peak, about 29 warps per SM (44 registers allow 62.5 %).
+  - 168M warp instructions, 766 per warp, about 380 per node. 16.6 of 32 threads are active per instruction.
+  - So the kernel is latency-bound. Each node is a chain of dependent loads: its row pointer, then its firing
+    ratios, then the neighbour index, then the position. Not enough warps are resident to cover it.
+  - Rough floor from traffic alone: 13M random 32-byte sectors (416 MB) per epoch through L2, about 30 % of them
+    from DRAM, plus the 41 MB row stream: 250 to 300 us. The measured epoch is about 3 times that.
+- **v10: each entry's neighbour index and firing ratio in one 8-byte load** (`er`, built by `ratio_kernel`). A
+  firing edge's neighbour index was a load that waited on the ratio's load; now both come in one load. The
+  layouts are bit-identical to v9's (U = 1 and 2, all four sets). 2080 Ti, 16 lanes, U = 2, 1200 epochs: kidney
+  1.788 -> 1.690 s, lymph 0.310 -> 0.298, pbmc_cross 0.203 -> 0.194, lung_zoom 0.055 (job 54787664).
+- **v11: rows above 256 entries get a block of 256 threads each** (`epoch_heavy_kernel`; the warp kernel skips
+  them), and the adaptive scale's 128 sources run as 128 one-thread blocks (`fr_sample_kernel`, then
+  `fr_update_kernel` sorts by rank in shared memory; each source's float64 code is unchanged, so the scale is
+  the same to the bit).
+  - The kNN graph's top level has no such rows. Kidney's coarse levels have 141 (level 1), 233 (2), 33 (3) and 2
+    (4). Level 2's 70 epochs took 50 ms, now 12 ms; level 3's 19 ms, now 8 ms. Kidney's initialization: 0.192 ->
+    0.140 s (2080 Ti).
+  - The heavy rows' sums are taken in another order, so pbmc_cross, lymph and kidney get new bits (lung_zoom has no
+    heavy row and keeps them).
+- **v12: the negative count's division by r uses `__fdividef`** (2 ulp) instead of CUDA's IEEE division, on the GPU
+  only. The estimate of the previous firing epoch can move by one where km / r lies within rounding of an integer;
+  the two corrections that follow bring it back. Bit-identical to v11 on all four sets and three GPUs.
+
+  | 1200 epochs, seconds | lung_zoom | pbmc_cross | lymph | kidney |
+  |---|---|---|---|---|
+  | 2080 Ti v9 (16 lanes, U 2) | 0.071 | 0.203 | 0.310 | 1.788 |
+  | 2080 Ti v10 | 0.055 | 0.194 | 0.298 | 1.690 |
+  | 2080 Ti v11 | 0.053 | 0.191 | 0.293 | 1.645 |
+  | 2080 Ti v12 | 0.052 | 0.185 | 0.287 | 1.574 |
+  | V100 v9 | 0.062 | 0.203 | 0.301 | 1.452 |
+  | V100 v12 | 0.062 | 0.189 | 0.278 | 1.283 |
+  | L40S v9 | 0.040 | 0.102 | 0.143 | 0.659 |
+  | L40S v10 | 0.039 | 0.101 | 0.142 | 0.624 |
+  | L40S v11 | 0.037 | 0.096 | 0.137 | 0.599 |
+  | L40S v12 | 0.037 | 0.098 | 0.137 | 0.557 |
+
+  Jobs: 2080 Ti 54787664 / 54788285 / 54788501, V100 54780590 / 54788507, L40S 54780594 / 54787669 / 54788298 /
+  54788511. At 200 epochs kidney is now 0.479 s on the 2080 Ti and 0.245 s on the L40S.
+- **Rejected: graph terms in float32** (`ECA_UMAP_CUDA_GRAPH_F32=1`, removed after v10). The membership terms as
+  `(double)expf(-d / sigma)` instead of float64 `exp`: 2,786 of 378k weights differ on lung_zoom (1,543 rows),
+  11,215 rows on lymph, 40,390 on kidney, at most 6e-5 relative. On the 2080 Ti (float64 at 1/32 of float32) the
+  graph took 0.056 s instead of 0.070 s on kidney and 17 instead of 20 ms on lymph (job 54787664): under 1 % of
+  a run, not worth a graph that differs from the CPU's.
 
 ### Against cuML (2080 Ti, same node, seconds from the kNN table)
 
 | data | cells | eca-umap 200 | cuML 25.12 200 | eca-umap 1200 | cuML 25.12 1200 | cuML 26.10 1200 |
 |---|---|---|---|---|---|---|
-| lung_zoom | 17,756 | 0.05 | 0.09 | 0.07 | 0.15 | 0.38 |
-| pbmc_cross | 67,573 | 0.20 | 0.20 | 0.34 | 0.41 | 1.18 |
-| lymph | 122,695 | 0.29 | 0.39 | 0.47 | 0.79 | 2.27 |
-| pansci_kidney | 438,842 | 0.92 | 3.93 | 2.19 | 5.29 | 13.9 |
+| lung_zoom | 17,756 | 0.050 | 0.093 | 0.074 | 0.142 | 0.38 |
+| pbmc_cross | 67,573 | 0.143 | 0.211 | 0.261 | 0.455 | 1.18 |
+| lymph | 122,695 | 0.189 | 0.386 | 0.420 | 0.778 | 2.27 |
+| pansci_kidney | 438,842 | 0.835 | 3.99 | 2.13 | 5.43 | 13.9 |
 
-- The eca-umap column is v5. The cuML 25.12 times are from the v1 job, on another 2080 Ti node.
+- The eca-umap column is v6 (sh03-12n07). The cuML 25.12 times are from the v5 job on the same node. cuML 25.12
+  from a random initialization at 1200 epochs: lymph 0.467 s, kidney 1.98 s, close to our whole run on kidney. Its
+  spectral initialization is what costs it; its graph and layout alone are a bar our layout has to clear too.
 - **cuML 26.10 is 2.6 to 2.9 times slower than 25.12 at 1200 epochs on this GPU, and slower at 200 too.** Why has
   not been looked into.
   - Its bundled cupy cannot JIT-compile its CUB kernels here: NVRTC fails with "incomplete type

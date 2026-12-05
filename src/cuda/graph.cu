@@ -7,7 +7,6 @@
 #include <cub/device/device_select.cuh>
 
 #include <cfloat>
-#include <cstdlib>
 #include <climits>
 #include <string>
 
@@ -18,7 +17,6 @@ namespace {
 
 // Directed memberships of row i, sorted by column, in a_idx/a_w[i * K ...]; a row naming a neighbour twice puts
 // the smallest such row in *err (graph.cpp's rule).
-template <bool F32>
 __global__ void membership_kernel(i64 n, int k, bool fix_self, const i64* __restrict__ ki,
                                   const float* __restrict__ kd, double target, i32* a_idx, float* a_w, int* a_len,
                                   int* err) {
@@ -39,18 +37,13 @@ __global__ void membership_kernel(i64 n, int k, bool fix_self, const i64* __rest
         const float d = dist(j);
         if (d > 0.0f) { rho = d; break; }
     }
-    // F32 (experiment): the bisection's terms in float32 (expf), summed in float64. Consumer GPUs run float64 at 1/32
-    // to 1/64 of float32. A term's error (about 1e-7) changes the bisection only where a step's sum lies near the
-    // 1e-5 stopping band, but that is often enough: 9 % of kidney's rows end with another sigma (weights up to 5e-5
-    // apart, A30 2026-12-04). Default: float64 as on the CPU.
     double lo = 0.0, hi = FLT_MAX, mid = 1.0;
     for (int it = 0; it < 64; ++it) {
         double psum = 0.0;
-        const float inv = (float)(1.0 / mid);
         for (int j = 1; j < K; ++j) {
             if (col(j) < 0) continue;
             const float d = __fsub_rn(dist(j), rho);
-            if (d > 0) psum = __dadd_rn(psum, F32 ? (double)expf(-d * inv) : exp(-__ddiv_rn((double)d, mid)));
+            if (d > 0) psum = __dadd_rn(psum, exp(-__ddiv_rn((double)d, mid)));
             else psum = __dadd_rn(psum, 1.0);
         }
         if (fabs(psum - target) < 1e-5) break;
@@ -147,13 +140,8 @@ DevCsr gpu_fuzzy_graph_dev(i64 n, int k, const i64* ki, const float* kd, bool fi
         const int none = INT_MAX;
         CK(cudaMemcpy(err.p, &none, sizeof(int), cudaMemcpyHostToDevice));
     }
-    const char* f32 = std::getenv("ECA_UMAP_CUDA_GRAPH_F32");  // experiment, see membership_kernel
-    if (f32 && f32[0] == '1')
-        membership_kernel<true><<<blocks(n), TPB>>>(n, k, fix_self, ki, kd, std::log2((double)K), a_idx.p, a_w.p,
-                                                    a_len.p, err.p);
-    else
-        membership_kernel<false><<<blocks(n), TPB>>>(n, k, fix_self, ki, kd, std::log2((double)K), a_idx.p, a_w.p,
-                                                     a_len.p, err.p);
+    membership_kernel<<<blocks(n), TPB>>>(n, k, fix_self, ki, kd, std::log2((double)K), a_idx.p, a_w.p, a_len.p,
+                                          err.p);
     int e = 0;
     err.to_host(&e, 1);
     if (e != INT_MAX)
