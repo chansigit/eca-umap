@@ -7,13 +7,16 @@
 #include <cub/device/device_select.cuh>
 
 #include <cfloat>
+#include <climits>
+#include <string>
 
 #include "common.cuh"
 
 namespace eu {
 namespace {
 
-// Directed memberships of row i, sorted by column, in a_idx/a_w[i * K ...]; a repeated neighbour sets *err.
+// Directed memberships of row i, sorted by column, in a_idx/a_w[i * K ...]; a row naming a neighbour twice puts
+// the smallest such row in *err (graph.cpp's rule).
 __global__ void membership_kernel(i64 n, int k, bool fix_self, const i64* __restrict__ ki,
                                   const float* __restrict__ kd, double target, i32* a_idx, float* a_w, int* a_len,
                                   int* err) {
@@ -22,6 +25,12 @@ __global__ void membership_kernel(i64 n, int k, bool fix_self, const i64* __rest
     const int K = k + (fix_self ? 1 : 0);
     auto col = [&](int j) -> i64 { return fix_self ? (j == 0 ? i : ki[i * k + j - 1]) : ki[i * k + j]; };
     auto dist = [&](int j) -> float { return fix_self ? (j == 0 ? 0.0f : kd[i * k + j - 1]) : kd[i * k + j]; };
+    for (int j = 1; j < K; ++j) {
+        const i64 c = col(j);
+        if (c < 0 || c == i) continue;
+        for (int t = 0; t < j; ++t)
+            if (col(t) == c) { atomicMin(err, (int)i); return; }
+    }
     float rho = 0.0f;
     for (int j = 0; j < K; ++j) {
         if (col(j) < 0) continue;
@@ -70,7 +79,6 @@ __global__ void membership_kernel(i64 n, int k, bool fix_self, const i64* __rest
         if (v == 0.0f) continue;
         int p = len;
         while (p > 0 && ri[p - 1] > c) --p;
-        if (p > 0 && ri[p - 1] == c) { atomicExch(err, 1); return; }
         for (int q = len; q > p; --q) { ri[q] = ri[q - 1]; rw[q] = rw[q - 1]; }
         ri[p] = (i32)c;
         rw[p] = v;
@@ -128,12 +136,16 @@ DevCsr gpu_fuzzy_graph_dev(i64 n, int k, const i64* ki, const float* kd, bool fi
     Dev<i32> a_idx((size_t)n * K);
     Dev<float> a_w((size_t)n * K);
     Dev<int> a_len(n), err(1);
-    CK(cudaMemset(err.p, 0, sizeof(int)));
+    {
+        const int none = INT_MAX;
+        CK(cudaMemcpy(err.p, &none, sizeof(int), cudaMemcpyHostToDevice));
+    }
     membership_kernel<<<blocks(n), TPB>>>(n, k, fix_self, ki, kd, std::log2((double)K), a_idx.p, a_w.p, a_len.p,
                                           err.p);
     int e = 0;
     err.to_host(&e, 1);
-    if (e) throw std::invalid_argument("a row of knn_indices names the same neighbour twice");
+    if (e != INT_MAX)
+        throw std::invalid_argument("eca-umap: knn_indices row " + std::to_string(e) + " names the same neighbour twice");
     // offsets of each row's entries
     Dev<i64> off(n + 1);
     CK(cudaMemset(off.p, 0, sizeof(i64)));

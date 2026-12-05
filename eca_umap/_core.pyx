@@ -108,6 +108,8 @@ def fuzzy_graph_csr(const int64_t[:, ::1] knn_idx, const float[:, ::1] knn_dist,
                     int device=0):
     cdef int64_t n = knn_idx.shape[0]
     cdef int k = knn_idx.shape[1]
+    if knn_dist.shape[0] != n or knn_dist.shape[1] != k:
+        raise ValueError("knn_idx and knn_dist differ in shape")
     cdef Csr g
     with nogil:
         if device == 1:
@@ -121,6 +123,10 @@ def layout(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, c
            sample, double a, double b, int n_epochs, double gamma, double alpha0, int nsr, int64_t nsel,
            uint64_t seed, int threads, int kernel, bint pin=True, double init_scale=0.15, int device=0):
     cdef int64_t n = ptr.shape[0] - 1
+    if n < 1 or idx.shape[0] != w.shape[0] or ptr[0] != 0 or ptr[n] != idx.shape[0]:
+        raise ValueError("ptr, idx and w are not a CSR matrix of at least one row")
+    if anchor.shape[1] != 2 or anchor.shape[0] != (n if sample is None else len(sample)):
+        raise ValueError("anchor must have two columns and a row per node (or per sampled node)")
     cdef UmapParams p
     p.a = a; p.b = b; p.gamma = gamma; p.alpha0 = alpha0; p.n_epochs = n_epochs; p.nsr = nsr; p.nsel = nsel
     p.init_scale = init_scale

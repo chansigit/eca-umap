@@ -257,3 +257,84 @@ def test_rejects_bad_input():
     for s in (0.0, -1.0, float("nan")):
         with pytest.raises(ValueError):
             eca_umap.umap(X, graph=G, init_scale=s)
+
+
+def test_rejects_malformed_input():
+    X, _ = blobs(200)
+    G = graph_of(X)
+    idx, dist = knn(X, 15)
+    for t in (0, -1, 0.5, True):
+        with pytest.raises((ValueError, TypeError)):
+            eca_umap.umap(X, graph=G, num_threads=t)
+        with pytest.raises((ValueError, TypeError)):
+            eca_umap.fuzzy_graph(idx, dist, num_threads=t)
+    # a CSR graph naming node n (sorted, one entry: canonical), and one naming -1
+    for c in (200, -1):
+        bad = sp.csr_matrix((np.ones(1, np.float32), np.array([c]), np.r_[0, np.ones(200, int)]), shape=(200, 200))
+        with pytest.raises(ValueError):
+            eca_umap.umap(X, graph=bad)
+    with pytest.raises(TypeError):  # float neighbour ids are not truncated
+        eca_umap.umap(X, knn_indices=idx.astype(np.float64), knn_dists=dist)
+    rep = idx.copy()
+    rep[5, 2] = rep[5, 1]  # row 5 names its nearest neighbour twice
+    with pytest.raises(ValueError, match="row 5"):
+        eca_umap.fuzzy_graph(rep, dist)
+    neg = dist.copy()
+    neg[3, 4] = -0.5
+    with pytest.raises(ValueError):
+        eca_umap.fuzzy_graph(idx, neg)
+    with pytest.raises(ValueError):
+        eca_umap.fuzzy_graph(idx[:, :0], dist[:, :0])
+    bad_params = [{"min_dist": -0.1}, {"spread": 0.0}, {"learning_rate": float("inf")},
+                  {"repulsion_strength": 0.0}, {"n_epochs": -1}, {"n_epochs": 2.5},
+                  {"negative_sample_rate": -1}, {"negative_selection_range": 0}]
+    for kw in bad_params:
+        with pytest.raises((ValueError, TypeError)):
+            eca_umap.umap(X, graph=G, **kw)
+    with pytest.raises(OverflowError):  # the kernels' buffers would not fit int counts
+        eca_umap.umap(X, graph=G, negative_sample_rate=10**9)
+
+
+def test_nan_in_an_unsampled_row(monkeypatch):
+    monkeypatch.setattr(eca_umap, "ANCHOR_SAMPLE", 100)
+    X, _ = blobs(300)
+    G = graph_of(X)
+    sample = np.random.default_rng(0).choice(300, size=100, replace=False)
+    X[np.setdiff1d(np.arange(300), sample)[0], 3] = np.nan
+    with pytest.raises(ValueError, match="data must be finite"):
+        eca_umap.umap(X, graph=G)
+
+
+def test_n_epochs_zero_returns_the_initialization():
+    X, _ = blobs(500)
+    G = graph_of(X)
+    Y0 = eca_umap.umap(X, graph=G, n_epochs=0)
+    assert np.isfinite(Y0).all()
+    assert np.array_equal(Y0, eca_umap.umap(X, graph=G, n_epochs=1))  # epoch 0 fires no edge either
+    assert not np.array_equal(Y0, eca_umap.umap(X, graph=G))
+
+
+def test_strided_csr_arrays_are_accepted():
+    X, _ = blobs(300)
+    G = graph_of(X)
+    S = sp.csr_matrix((np.repeat(G.data, 2)[::2], G.indices, G.indptr), shape=G.shape)
+    assert not S.data.flags.c_contiguous
+    assert np.array_equal(eca_umap.umap(X, graph=S), eca_umap.umap(X, graph=G))
+
+
+def test_missing_neighbours_count_nowhere():
+    X, _ = blobs(300)
+    idx, dist = knn(X, 15)
+    idx[:, -1] = -1
+    far = dist.copy()
+    far[:, -1] = 99.0  # the distance of a missing neighbour must not move the bandwidth
+    assert (eca_umap.fuzzy_graph(idx, dist) != eca_umap.fuzzy_graph(idx, far)).nnz == 0
+
+
+def test_huge_coordinates_give_a_finite_anchor():
+    X, _ = blobs(300)
+    G = graph_of(X)
+    assert np.isfinite(eca_umap.umap(X.astype(np.float64) * 1e40, graph=G)).all()
+    # both brought to the same magnitude by an exact power of 2: the same layout
+    big = eca_umap.umap(X.astype(np.float64) * 2.0**140, graph=G)
+    assert np.array_equal(big, eca_umap.umap(X.astype(np.float64) * 2.0**-140, graph=G))

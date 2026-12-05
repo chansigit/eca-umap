@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <stdexcept>
 #include <vector>
 
 #include <omp.h>
@@ -93,13 +94,16 @@ void report(const char* what, const Clock& since) {
 
 void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* anchor, const i64* sample, i64 m,
           const UmapParams& p, float* out) {
+    if (p.threads < 1) throw std::invalid_argument("eca-umap: threads must be at least 1");
     const Pin pin(p.pin ? p.threads : 1);
     const bool vb = verbose();
     Clock t0 = clock_now();
     const int E_default = n <= 10000 ? 500 : 1200;  // umap-learn: 200; where knn converged on 19 datasets
-    const int E = p.n_epochs > 0 ? p.n_epochs : E_default;
-    // edges below w_max / n_epochs never fire; umap-learn drops them before the initialization too. In parallel
-    // from 65,536 edges per thread: a maximum, per-row counts and per-row copies do not depend on the threads.
+    const int E = p.n_epochs >= 0 ? p.n_epochs : E_default;  // 0: the scaled initialization (no epoch fires)
+    // edges below w_max / n_epochs never fire; umap-learn drops them before the initialization too. Runs of at
+    // most 10 epochs prune at the default number of epochs, as umap-learn does (its default being 200, ours
+    // E_default). In parallel from 65,536 edges per thread: a maximum, per-row counts and per-row copies do not
+    // depend on the threads.
     const int T = (int)std::min<i64>(std::max(p.threads, 1), std::max<i64>(1, ptr[n] / 65536));
     float wmax = 0.0f;
 #pragma omp parallel for reduction(max : wmax) schedule(static) num_threads(team(T)) if (T > 1)

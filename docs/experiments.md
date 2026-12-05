@@ -1169,6 +1169,54 @@ The kernels did not change (only the default epochs), so the per-CPU suite runs 
 54723739, 54723744: every kernel each CPU can run, 21 passed, 1 skipped) still hold; the suite on dev after the
 change: 21 passed, 1 skipped.
 
+## 0.1.1: input checks, 64-bit offsets, buffers allocated once (2026-12-04)
+
+The fixes from the review of 0.1.0, approved by the owner. None may change a valid result.
+
+**What changed**
+
+- Python checks every input before C++ sees it. `num_threads` must be an integer of at least 1 (not a bool or a
+  float). A graph gets scipy's full CSR check (`check_format(full_check=True)`), then contiguous arrays. A kNN table
+  must have an integer dtype, indices in [-1, n), k ≥ 1, and finite, non-negative distances. The data must be finite
+  in every row (checked in chunks of 65,536 rows, not only the rows the PCA samples); the anchor must be finite.
+  Float parameters must be finite and in range; `negative_sample_rate` ≥ 0, `negative_selection_range` ≥ 1.
+  `n_epochs=None` is the default, `0` returns the initialization without optimizing, negative values are rejected.
+- In C++, a row of the kNN table that names one neighbour twice is rejected (the check runs inside the parallel
+  region, records the first bad row and throws after it). `-1` slots count nowhere: not in rho, not in the
+  bandwidth sum, not in the mean distance. The Cython layer checks shapes and CSR ends again.
+- Offsets into the coordinate arrays are 64-bit (`2 * (i64)j`), so n above 2^30 does not wrap. `max_neg` and the
+  buffer sizes are computed in 64-bit; a degree or degree × negative_sample_rate too large for the kernel's
+  32-bit counters throws `OverflowError`.
+- The per-thread epoch buffers are allocated once per `optimize_layout` (`EpochScratch`), not once per epoch.
+  Allocations inside OpenMP regions (initialization) catch the exception, let the other threads finish and rethrow
+  after the region (`OmpError`), so a failed allocation is a `MemoryError` and not a terminated process.
+- Packaging: `setuptools>=77` (for the SPDX licence string), `setup.py` stops on anything but x86-64 Linux,
+  `__version__` from the installed metadata, version 0.1.1, a changes section in the README. The README now says
+  that runs of 10 epochs or fewer prune the graph at the default epochs, as umap-learn does at its 200.
+
+**Bit identity.** The 0.1.0 wheel and the dev worktree, one after the other in the science image 20261203-1, on a
+dev node (sh04-18n31, job 54768034, 4 CPUs; `runs/eca-umap-20261203/fix011/`): lung_zoom and pbmc_cross, from the
+production graph and from the comparison's kNN table, at 1 and 4 threads (200 epochs, min_dist 0.5), and the
+fuzzy graph's CSR arrays from the kNN table: 10 of 10 files identical.
+
+**Tests.** Six new tests (each rejection, NaN in a row the PCA does not sample, `n_epochs=0`, strided CSR arrays,
+missing neighbours, coordinates at 1e40 and at 2^±140). Suite: 27 passed, 1 skipped (the instruction-set check needs
+objdump; run on the host with it: 10 functions of the newer kernels use newer instructions, 0 others).
+
+**Where it differs from the brief, and why**
+
+- The anchor is not computed in float64 throughout: that changes every anchor's bits. Data of extreme magnitude
+  (largest |x| above 1e30 or below 1e-30) is scaled by a power of 2 first, which is exact, and the anchor is checked
+  finite.
+- `repulsion_strength` must be above 0, not at least 0: at 0 the start size is 0 and every node sits at the origin.
+- The serial sum of every distance in the kNN table (`mean_all`) is gone: with non-negative distances a row whose
+  rho is 0 has every membership 1, so the value was never used. Results are identical.
+- Negative distances are now rejected; 0.1.0 did not check them.
+- n = 0 returns an empty (0, 2) array.
+- The scratch blocks are allocated for the larger of the thread count and the pinned team, each at the full size,
+  not per thread on demand.
+- `__version__` comes from importlib.metadata, so a stale dist-info earlier on `sys.path` would report its version.
+
 ## Open
 
 - **Epochs by convergence per run.** The epochs a set needs do not follow its size (pbmc_T 100, ts_spleen 1200 at
