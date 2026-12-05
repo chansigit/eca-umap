@@ -411,7 +411,8 @@ std::vector<float> level(const Csr& G, CsrD&& L, bool top, const std::vector<flo
     const bool vb = verbose();
     char buf[128];
     Clock t = clock_now();
-    Coarse C = coarsen(G, top ? nullptr : &L, parts, lseed, p.threads);
+    Coarse C = p.device == 1 ? gpu_coarsen(G, top ? nullptr : &L, parts, lseed)
+                             : coarsen(G, top ? nullptr : &L, parts, lseed, p.threads);
     L = CsrD();  // the level above's sums are not needed any more
     if (vb) {
         std::snprintf(buf, sizeof buf, "level %d: coarsen %lld nodes (%lld edges) into %lld parts", depth,
@@ -463,6 +464,7 @@ std::vector<float> level(const Csr& G, CsrD&& L, bool top, const std::vector<flo
     lp.seed = mix64(lseed ^ 0x6c61796f7574ULL);
     lp.threads = p.threads;
     lp.kernel = p.kernel;
+    lp.device = p.device;
     t = clock_now();
     optimize_layout(C.T, Y.data(), lp);
     if (vb) {

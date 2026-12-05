@@ -18,4 +18,8 @@ Csr gpu_fuzzy_graph(i64, int, const i64*, const float*, bool) {
     throw std::runtime_error("eca-umap was built without CUDA");
 }
 
+Coarse gpu_coarsen(const Csr&, const CsrD*, i64, u64) {
+    throw std::runtime_error("eca-umap was built without CUDA");
+}
+
 }  // namespace eu

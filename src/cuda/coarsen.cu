@@ -7,6 +7,10 @@
 #include <cub/device/device_run_length_encode.cuh>
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_select.cuh>
+#include <cuda/std/functional>
+
+#include <algorithm>
+#include <vector>
 
 #include "common.cuh"
 
@@ -207,7 +211,7 @@ struct DevCoarse {
 };
 
 // G: the level's layout graph; L: the summed weights of the level above (null at the top level).
-DevCoarse gpu_coarsen(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed) {
+DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed) {
     const i64 n = G.n;
     DevCoarse C;
     C.parts = parts;
@@ -332,6 +336,48 @@ DevCoarse gpu_coarsen(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed) {
     }
     CK(cudaGetLastError());
     C.labels = std::move(lab);
+    return C;
+}
+
+// The same from host graphs, the result copied back (init.cpp's level() with device 1).
+Coarse gpu_coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed) {
+    DevCsr g;
+    g.n = G.n;
+    g.nnz = G.nnz();
+    g.ptr = Dev<i64>(G.ptr.data(), G.ptr.size());
+    g.idx = Dev<i32>(G.idx.data(), G.idx.size());
+    g.w = Dev<float>(G.w.data(), G.w.size());
+    DevCsrD l;
+    if (L) {
+        l.n = L->n;
+        l.nnz = (i64)L->idx.size();
+        l.ptr = Dev<i64>(L->ptr.data(), L->ptr.size());
+        l.idx = Dev<i32>(L->idx.data(), L->idx.size());
+        l.w = Dev<double>(L->w.data(), L->w.size());
+    }
+    DevCoarse D = gpu_coarsen_dev(g, L ? &l : nullptr, parts, seed);
+    Coarse C;
+    C.parts = parts;
+    C.iterations = D.iterations;
+    C.propagated = D.propagated;
+    C.outliers = D.outliers;
+    C.random = D.random;
+    C.labels.resize(G.n);
+    D.labels.to_host(C.labels.data(), G.n);
+    C.S.n = parts;
+    C.S.ptr.resize(parts + 1);
+    C.S.idx.resize(D.S.nnz);
+    C.S.w.resize(D.S.nnz);
+    D.S.ptr.to_host(C.S.ptr.data(), parts + 1);
+    D.S.idx.to_host(C.S.idx.data(), D.S.nnz);
+    D.S.w.to_host(C.S.w.data(), D.S.nnz);
+    C.T.n = parts;
+    C.T.ptr.resize(parts + 1);
+    C.T.idx.resize(D.T.nnz);
+    C.T.w.resize(D.T.nnz);
+    D.T.ptr.to_host(C.T.ptr.data(), parts + 1);
+    D.T.idx.to_host(C.T.idx.data(), D.T.nnz);
+    D.T.w.to_host(C.T.w.data(), D.T.nnz);
     return C;
 }
 

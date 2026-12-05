@@ -140,6 +140,7 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
     ip.seed = mix64(p.seed ^ 0x696e6974ULL);
     ip.threads = p.threads;
     ip.kernel = p.kernel;
+    ip.device = p.device;
     std::vector<i64> smp(sample, sample + (sample ? m : 0));
     std::vector<float> xy = recursive_init(g, anchor, smp, ip);
     if (vb) report("initialization", t1);

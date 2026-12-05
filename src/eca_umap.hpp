@@ -146,6 +146,7 @@ struct InitParams {
     u64 seed = 0;
     int threads = 1;
     int kernel = 0;
+    int device = 0;  // 1: coarsening and level layouts on the GPU (the same coarsening as the CPU's)
 };
 // Initial coordinates (n x 2). anchor: m x 2 coordinates of the sampled nodes `sample` (sorted; empty = all).
 std::vector<float> recursive_init(const Csr& g, const float* anchor, const std::vector<i64>& sample,
@@ -163,6 +164,7 @@ struct Coarse {
     i64 random = 0;          // nodes with no labelled node within reach, given a random part
 };
 Coarse coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed, int threads);
+Coarse gpu_coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed);  // the same on the GPU
 void expand(const Csr& G, const i32* labels, const float* Y, double* out, int threads);
 void procrustes(const float* anchor, const float* xy, i64 m, float rot[4]);
 

@@ -120,10 +120,11 @@ __global__ void epoch_kernel(Args A, int ep, const float2* __restrict__ xy, floa
     out[i] = make_float2(nx, ny);
 }
 
-// One warp per node. The lanes read the row's edges 32 at a time (coalesced), each lane computes the attraction of
-// its firing edges, then the node's negatives are shared out the same way (negative q to lane q mod 32). Each lane
-// sums its own terms in order; lane 0 then takes the warp's sum by a fixed butterfly. The order of every addition is
-// fixed by the node's data alone, the same on every NVIDIA GPU (a warp is 32 lanes on all of them).
+// G lanes per node (G = 4, 8, 16 or 32: a group within a warp). The lanes read the row's edges G at a time
+// (coalesced), each lane computes the attraction of its firing edges, then the node's negatives are shared out the
+// same way (negative q to lane q mod G). Each lane sums its own terms in order; the group's first lane then takes the
+// sum by a fixed butterfly. The order of every addition is fixed by the node's data and G alone, the same on every
+// NVIDIA GPU.
 __device__ __forceinline__ void attraction(float2 p, float2 q, float a, float b, float att_k, float& fx, float& fy) {
     const float dx = p.x - q.x, dy = p.y - q.y;
     const float s = dx * dx + dy * dy;
@@ -135,12 +136,15 @@ __device__ __forceinline__ void attraction(float2 p, float2 q, float a, float b,
     fy += g * dy;
 }
 
+template <int G>
 __global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy, float2* __restrict__ out,
                                   float4* __restrict__ mv, const float2* __restrict__ neg_xy,
                                   const i32* __restrict__ rank) {
-    const i64 i = ((i64)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int lane = threadIdx.x & 31;
-    if (i >= A.n) return;  // the whole warp
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = threadIdx.x & (G - 1);
+    // no early return: every lane of the warp takes part in the shuffles below; a group past the end has no edges
+    const bool valid = t / G < A.n;
+    const i64 i = valid ? t / G : A.n - 1;
     const Step S = A.steps[ep];
     const float K = A.scale ? (float)(*A.scale) * A.k0 : A.k0;
     const float nf = (float)ep, nf1 = (float)(ep - 1), rcn = A.c_neg;
@@ -148,7 +152,7 @@ __global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
     const float2 p = xy[i];
     float fx = 0.0f, fy = 0.0f;
     int Q = 0;
-    for (i64 e = A.ptr[i] + lane, end = A.ptr[i + 1]; e < end; e += 32) {
+    for (i64 e = A.ptr[i] + lane, end = valid ? A.ptr[i + 1] : 0; e < end; e += G) {
         const float r = __ldg(A.r + e);
         const int k = (int)(nf * r);
         if (k <= (int)(nf1 * r)) continue;
@@ -156,7 +160,7 @@ __global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
         attraction(p, xy[__ldg(A.idx + e)], a, b, A.att_k, fx, fy);
     }
 #pragma unroll
-    for (int o = 16; o; o >>= 1) Q += __shfl_xor_sync(0xffffffffu, Q, o);
+    for (int o = G / 2; o; o >>= 1) Q += __shfl_xor_sync(0xffffffffu, Q, o, G);
     if (Q) {
         const u32 rs = row_salt(S.salt, i);
         const u32 range = A.neg_range;
@@ -166,7 +170,7 @@ __global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
             st = st < 0 ? 0 : (st > A.n - (i64)range ? A.n - (i64)range : st);
             base = (u32)st;
         }
-        for (int q = lane; q < Q; q += 32) {
+        for (int q = lane; q < Q; q += G) {
             const i32 k = (i32)(base + below(neg_hash(rs, (u32)q), range));
             const float2 o = neg_xy[k];
             const float dx = p.x - o.x, dy = p.y - o.y;
@@ -182,11 +186,11 @@ __global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
         }
     }
 #pragma unroll
-    for (int o = 16; o; o >>= 1) {
-        fx += __shfl_xor_sync(0xffffffffu, fx, o);
-        fy += __shfl_xor_sync(0xffffffffu, fy, o);
+    for (int o = G / 2; o; o >>= 1) {
+        fx += __shfl_xor_sync(0xffffffffu, fx, o, G);
+        fy += __shfl_xor_sync(0xffffffffu, fy, o, G);
     }
-    if (lane) return;
+    if (lane || !valid) return;
     float4 m = mv[i];
     float nx = p.x, ny = p.y;
     if (fx != 0.0f) {
@@ -407,9 +411,18 @@ void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
     A.b2 = b2;
     A.neg_range = (u32)(window ? Reff : n);
 
-    // ECA_UMAP_CUDA_KERNEL=thread: one thread per node (the first version, for comparison); default: one warp
+    // ECA_UMAP_CUDA_KERNEL=thread: one thread per node (the first version, for comparison); else G lanes per node,
+    // ECA_UMAP_CUDA_LANES = 4, 8, 16 or 32 (default 32) (experiments, 2026-12-04)
     const char* kv = std::getenv("ECA_UMAP_CUDA_KERNEL");
     const bool warp = !(kv && std::string(kv) == "thread");
+    const char* lv = std::getenv("ECA_UMAP_CUDA_LANES");
+    const int G = lv ? std::atoi(lv) : 32;
+    if (G != 4 && G != 8 && G != 16 && G != 32) throw std::invalid_argument("ECA_UMAP_CUDA_LANES must be 4, 8, 16 or 32");
+    int ep_now = 0;
+    auto launch = [&](auto kern, int lanes, const float2* c, float2* x) {
+        kern<<<blocks((i64)lanes * n), TPB>>>(A, ep_now, c, x, d_mv.p, window ? d_sorted.p : c,
+                                              window ? d_rank.p : nullptr);
+    };
     float2 *cur = d_xy.p, *nxt = d_out.p;
     for (int ep = 1; ep < E; ++ep) {
         if (window) {
@@ -426,17 +439,20 @@ void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
             if (p.adapt && ep >= 10 && ep <= E / 2 && ep % 10 == 0)
                 force_ratio_kernel<<<1, 128>>>(n, Reff, cur, d_porder.p, d_steps.p, ep, p.a, p.b, p.gamma, d_state.p);
         }
-        if (warp)
-            epoch_warp_kernel<<<blocks(32 * n), TPB>>>(A, ep, cur, nxt, d_mv.p, window ? d_sorted.p : cur,
-                                                       window ? d_rank.p : nullptr);
-        else
+        ep_now = ep;
+        if (warp) {
+            if (G == 32) launch(epoch_warp_kernel<32>, 32, cur, nxt);
+            else if (G == 16) launch(epoch_warp_kernel<16>, 16, cur, nxt);
+            else if (G == 8) launch(epoch_warp_kernel<8>, 8, cur, nxt);
+            else launch(epoch_warp_kernel<4>, 4, cur, nxt);
+        } else
             epoch_kernel<<<blocks(n), TPB>>>(A, ep, cur, nxt, d_mv.p, window ? d_sorted.p : cur,
                                              window ? d_rank.p : nullptr);
         std::swap(cur, nxt);
     }
     CK(cudaGetLastError());
     CK(cudaMemcpy(xy, cur, n * sizeof(float2), cudaMemcpyDeviceToHost));
-    if (vb) report(warp ? "cuda epochs (warp per node)" : "cuda epochs (thread per node)", t1);
+    if (vb) report(warp ? ("cuda epochs (" + std::to_string(G) + " lanes per node)").c_str() : "cuda epochs (thread per node)", t1);
 }
 
 }  // namespace eu

@@ -53,7 +53,8 @@ struct DevCsr {
 };
 
 constexpr int TPB = 256;
-inline unsigned blocks(i64 n) { return (unsigned)((n + TPB - 1) / TPB); }
+// at least one block: a launch of none fails ("invalid configuration argument"); every kernel checks its bound
+inline unsigned blocks(i64 n) { return n > 0 ? (unsigned)((n + TPB - 1) / TPB) : 1u; }
 
 }  // namespace
 }  // namespace eu

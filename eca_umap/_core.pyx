@@ -60,6 +60,7 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
     vector[float] recursive_init(const Csr& g, const float* anchor, const vector[int64_t]& sample,
                                  const InitParams& p) except +
     Coarse coarsen(const Csr& G, const CsrD* L, int64_t parts, uint64_t seed, int threads) except +
+    Coarse gpu_coarsen(const Csr& G, const CsrD* L, int64_t parts, uint64_t seed) except +
     void expand(const Csr& G, const int32_t* labels, const float* Y, double* out, int threads) except +
     void procrustes(const float* anchor, const float* xy, int64_t m, float* rot) except +
     void schedule_totals(const float* w, int64_t nnz, int n_epochs, int nsr, cbool counters, int32_t* fires,
@@ -180,7 +181,7 @@ def _init(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, co
 
 
 def _coarsen(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, L, int64_t parts, uint64_t seed,
-             int threads):
+             int threads, int device=0):
     """One coarsening step (test hook). L = (ptr, idx, w float64) of the level above's sums, or None."""
     cdef Csr G = to_csr(ptr, idx, w)
     cdef CsrD Ld
@@ -197,7 +198,10 @@ def _coarsen(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w,
         Lp = &Ld
     cdef Coarse C
     with nogil:
-        C = coarsen(G, Lp, parts, seed, threads)
+        if device == 1:
+            C = gpu_coarsen(G, Lp, parts, seed)
+        else:
+            C = coarsen(G, Lp, parts, seed, threads)
     labels = np.empty(C.labels.size(), dtype=np.int32)
     cdef int32_t[::1] lv = labels
     memcpy(&lv[0], C.labels.data(), C.labels.size() * 4)
