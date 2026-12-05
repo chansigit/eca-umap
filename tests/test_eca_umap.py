@@ -1,6 +1,9 @@
 """eca-umap's tests. Reference values from umap-learn 0.6 are stored in data/umap06.npz (bench/make_fixtures.py)."""
 
 import os
+import shutil
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -211,8 +214,9 @@ def test_disconnected_components_and_duplicates():
 def test_a_group_on_an_axis_of_its_own_stays_near():
     # 100 cells far out along an axis of their own, tied to one blob by a thin bridge: the PCA's second axis is that
     # group against the rest, along which the rest is narrow. Scaling each anchor axis by itself, as umap-learn
-    # does, put the group 5 to 6 x r90 from the layout's median; one factor for both axes keeps it near 3
-    # (docs/experiments.md, "Groups thrown far from the rest").
+    # does, put the group 5 to 6 x r90 from the layout's median; one factor for both axes keeps it near 3 at
+    # umap-learn's start size (docs/experiments.md, "Groups thrown far from the rest"), and the smaller default start
+    # puts it next to the rest, about 1.1 ("More compact").
     rng = np.random.default_rng(0)
     e = np.eye(10)
     X = np.concatenate([
@@ -221,9 +225,20 @@ def test_a_group_on_an_axis_of_its_own_stays_near():
         rng.normal(size=(100, 10)) + 40 * e[1],
         np.linspace(0, 1, 60)[:, None] * 40 * e[1] + 0.3 * rng.normal(size=(60, 10)),
     ]).astype(np.float32)
-    Y = eca_umap.umap(X, graph=graph_of(X), num_threads=2).astype(np.float64)
-    r = np.linalg.norm(Y - np.median(Y, 0), axis=1)
-    assert r.max() / np.quantile(r, 0.9) < 4.0
+    G = graph_of(X)
+    for kw, limit in (({}, 2.0), ({"init_scale": 1.0}, 4.0)):
+        Y = eca_umap.umap(X, graph=G, num_threads=2, **kw).astype(np.float64)
+        r = np.linalg.norm(Y - np.median(Y, 0), axis=1)
+        assert r.max() / np.quantile(r, 0.9) < limit, kw
+
+
+@pytest.mark.skipif(shutil.which("objdump") is None, reason="needs objdump (binutils)")
+def test_newer_instructions_only_in_their_kernels():
+    # The kernels for newer CPUs are separate objects built with their own -march; an inline function or template
+    # they instantiate, if the linker kept their copy, would run newer instructions on any CPU (bench/isa_check.py).
+    check = Path(__file__).parent.parent / "bench" / "isa_check.py"
+    r = subprocess.run([sys.executable, str(check), _core.__file__], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
 
 
 def test_rejects_bad_input():
@@ -239,3 +254,6 @@ def test_rejects_bad_input():
         eca_umap.umap(X, graph=bad)
     with pytest.raises(ValueError):
         eca_umap.umap(X)
+    for s in (0.0, -1.0, float("nan")):
+        with pytest.raises(ValueError):
+            eca_umap.umap(X, graph=G, init_scale=s)

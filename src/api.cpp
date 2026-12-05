@@ -1,5 +1,7 @@
 // The whole layout, as umap-learn 0.6's simplicial_set_embedding with init="recursive" and optimizer="adam":
 // prune weak edges, recursive initialization, isotropic rescale, Adam layout; nodes without edges become NaN.
+// Two defaults differ from umap-learn's: init_scale 0.15 (its init_scale_factor, default 1) and 1200 epochs above
+// 10,000 nodes (its 200; docs/experiments.md, Epochs by convergence); see the rescale below.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -94,7 +96,7 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
     const Pin pin(p.pin ? p.threads : 1);
     const bool vb = verbose();
     Clock t0 = clock_now();
-    const int E_default = n <= 10000 ? 500 : 200;
+    const int E_default = n <= 10000 ? 500 : 1200;  // umap-learn: 200; where knn converged on 19 datasets
     const int E = p.n_epochs > 0 ? p.n_epochs : E_default;
     // edges below w_max / n_epochs never fire; umap-learn drops them before the initialization too. In parallel
     // from 65,536 edges per thread: a maximum, per-row counts and per-row copies do not depend on the threads.
@@ -138,7 +140,11 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
     std::vector<float> xy = recursive_init(g, anchor, smp, ip);
     if (vb) report("initialization", t1);
 
-    // isotropic rescale to a robust span of log10(n) * 3 * log2(gamma + 1)
+    // isotropic rescale to a robust span of init_scale x log10(n) * 3 * log2(gamma + 1), init_scale = umap-learn's
+    // init_scale_factor: eca-umap's default 0.15, umap-learn's 1. Neither Adam nor the 0.5 SGD moves a group that is
+    // out of contact with the rest, so a loosely tied group ends about where the start puts it: at umap-learn's size
+    // far out and in pieces (lymph node myeloid cells); at 0.15, next to the rest as in the 0.5 layout, whose
+    // [0, 10] box is about that size (docs/experiments.md, "More compact").
     {
         double mean[2] = {0, 0};
         for (i64 i = 0; i < n; ++i) { mean[0] += xy[2 * i]; mean[1] += xy[2 * i + 1]; }
@@ -161,7 +167,7 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
             sp[d] = hi - lo;
             if (sp[d] == 0.0) sp[d] = 1.0;
         }
-        const double target = std::log10((double)n) * 3.0 * std::log2(p.gamma + 1.0);
+        const double target = p.init_scale * std::log10((double)n) * 3.0 * std::log2(p.gamma + 1.0);
         const float k = (float)(target / std::exp(0.5 * (std::log(sp[0]) + std::log(sp[1]))));
         for (i64 i = 0; i < 2 * n; ++i) xy[i] *= k;
     }

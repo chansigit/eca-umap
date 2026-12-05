@@ -137,7 +137,8 @@ Csr fuzzy_graph(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fi
 // ---------------------------------------------------------------- whole layout
 struct UmapParams {
     double a = 1.577, b = 0.895, gamma = 1.0, alpha0 = 1.0;
-    int n_epochs = 0;       // 0: 500 up to 10,000 nodes, else 200
+    double init_scale = 0.15;  // umap-learn's init_scale_factor (its default 1)
+    int n_epochs = 0;       // 0: 500 up to 10,000 nodes, else 1200 (umap-learn: 200)
     int nsr = 5;
     i64 nsel = 200000;
     u64 seed = 0;

@@ -103,6 +103,7 @@ def umap(
     min_dist=0.1,
     spread=1.0,
     n_epochs=None,
+    init_scale=0.15,
     learning_rate=1.0,
     repulsion_strength=1.0,
     negative_sample_rate=5,
@@ -116,7 +117,12 @@ def umap(
 
     Give the fuzzy graph (`graph`, e.g. scanpy's connectivities) or a kNN table (`knn_indices`, `knn_dists`,
     see fuzzy_graph). `data` only orients the layout: the initialization is anchored on its PCA. Nodes without
-    edges get NaN. n_epochs None: 500 up to 10,000 nodes, else 200.
+    edges get NaN. n_epochs None: 500 up to 10,000 nodes, else 1200 (umap-learn: 200).
+
+    init_scale: umap-learn's init_scale_factor, the size of the start against umap-learn 0.6's (default 0.15,
+    umap-learn's 1). From the smaller start, groups loosely tied to the rest end next to it, as in the 0.5
+    layout; at 1 they end nearer their distance in `data`, some far out. init_scale=1, n_epochs=200 are
+    umap-learn 0.6's settings.
 
     pin_threads: when `num_threads` equals the number of CPUs the calling thread may run on (a pool task, or
     num_threads=len(os.sched_getaffinity(0))), each thread runs on one of those CPUs during the call, and every
@@ -142,6 +148,8 @@ def umap(
     w = np.asarray(graph.data, dtype=np.float32)
     if not np.isfinite(w).all() or (w < 0).any():
         raise ValueError("graph weights must be finite and non-negative")
+    if not (np.isfinite(init_scale) and init_scale > 0):
+        raise ValueError("init_scale must be finite and greater than zero")
     a, b = find_ab_params(float(spread), float(min_dist))
     anchor, sample = _anchor(data, seed)
     return _core.layout(
@@ -161,4 +169,5 @@ def umap(
         int(num_threads),
         int(_kernel),
         bool(pin_threads),
+        float(init_scale),
     )

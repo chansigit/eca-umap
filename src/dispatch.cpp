@@ -52,6 +52,8 @@ const Variant* choose() {
     else if (__builtin_cpu_is("znver2")) name = "znver2";
     else if (__builtin_cpu_supports("x86-64-v3")) name = "avx2";
     const Variant* v = runnable(name);
+    // a family known by its model whose wide units are switched off (a VM, a kernel option): the generic builds
+    if (!v) v = runnable(__builtin_cpu_supports("x86-64-v4") ? "avx512" : "avx2");
     return v ? v : &VARIANTS[0];
 }
 

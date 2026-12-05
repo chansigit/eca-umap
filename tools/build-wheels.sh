@@ -1,0 +1,39 @@
+#!/bin/bash
+# Release wheels of a commit, built with apptainer from a clean export (git archive):
+#   OUT=<dir> bash tools/build-wheels.sh general|image [commit]
+# general  Linux x86-64 wheels for CPython 3.9 to 3.13, built in quay.io/pypa/manylinux_2_28_x86_64 (glibc 2.28 or
+#          newer), version as in pyproject.toml: what `pip install` takes from a release.
+# image    one CPython 3.12 wheel for ECA-RSI's compute image, built in python:3.12-trixie as eca-harmony's is; the
+#          version gets the commit (0.1.0+g1234567) so the wheel names its source.
+# auditwheel puts libgomp into each wheel. setup.py compiles the epoch kernel for every CPU family whatever the build
+# machine, so any x86-64 machine can build. Images: MANYLINUX_IMG and TRIXIE_IMG (.sif files; pulled when missing).
+# The build dependencies come from PyPI. The export stays in $TMPDIR (printed).
+set -euo pipefail
+KIND=${1:?general or image}; REF=${2:-HEAD}
+SRC=$(cd "$(dirname "$0")/.." && pwd)
+OUT=${OUT:?OUT=<dir for the wheels>}; mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
+SHA=$(git -C "$SRC" rev-parse --verify "$REF^{commit}")
+T=$(mktemp -d "${TMPDIR:-/tmp}/eca-umap-wheels.XXXXXX"); echo "building $KIND wheels of $SHA in $T"
+git -C "$SRC" archive --prefix=src/ "$SHA" | tar x -C "$T"
+case $KIND in
+  general)
+    IMG=${MANYLINUX_IMG:-$T/manylinux_2_28_x86_64.sif}
+    [ -f "$IMG" ] || apptainer pull "$IMG" docker://quay.io/pypa/manylinux_2_28_x86_64
+    SCRIPT='gcc --version | head -1
+      for py in cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313; do
+        /opt/python/$py/bin/python -m pip wheel -q --no-deps -w dist ./src
+      done
+      for w in dist/*.whl; do auditwheel repair -w "$OUT" "$w"; done' ;;
+  image)
+    IMG=${TRIXIE_IMG:-$T/python312-trixie.sif}
+    [ -f "$IMG" ] || apptainer pull "$IMG" docker://python:3.12-trixie
+    sed -i -E "s/^version = \"([^\"]+)\"/version = \"\1+g${SHA:0:7}\"/" "$T/src/pyproject.toml"
+    SCRIPT='gcc --version | head -1
+      python -m venv venv && venv/bin/pip install -q build auditwheel patchelf
+      venv/bin/python -m build --wheel --outdir dist ./src > build.log 2>&1 || { tail -40 build.log; exit 1; }
+      venv/bin/auditwheel repair -w "$OUT" dist/*.whl' ;;
+  *) echo "general or image" >&2; exit 2 ;;
+esac
+# --cleanenv: the host's compiler settings must not reach the image's compiler.
+apptainer exec --cleanenv --bind "$T,$OUT" --pwd "$T" --env "OUT=$OUT" "$IMG" bash -euo pipefail -c "$SCRIPT"
+ls -la "$OUT"; sha256sum "$OUT"/*.whl

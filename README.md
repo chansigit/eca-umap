@@ -7,6 +7,15 @@ CPU family, and small in memory. It lays out a fuzzy graph you already have, for
 
 It was written for ECA-RSI, where the layout of a 120,000-cell atlas has to take seconds, not minutes.
 
+## Install
+
+```bash
+pip install eca-umap -f https://github.com/chansigit/eca-umap/releases/expanded_assets/v0.1.0
+```
+
+The release has wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.04 and later), CPython
+3.9 to 3.13. Elsewhere build from source (below).
+
 ## Use
 
 ```python
@@ -27,9 +36,20 @@ Without a graph, give a kNN table instead: `eca_umap.umap(X, knn_indices=idx, kn
 umap-learn's convention each row starts with the cell itself; `fix_self_nn=True` takes tables that hold
 neighbours only. `eca_umap.fuzzy_graph(...)` returns the graph alone.
 
-Parameters follow umap-learn: `min_dist`, `spread`, `n_epochs` (500 up to 10,000 cells, else 200),
+Parameters follow umap-learn: `min_dist`, `spread`, `n_epochs` (500 up to 10,000 cells, else 1200),
 `learning_rate`, `repulsion_strength`, `negative_sample_rate`, `negative_selection_range` (hard negatives
-above 200,000 cells) and `seed`.
+above 200,000 cells), `init_scale` (umap-learn's `init_scale_factor`) and `seed`.
+
+Two defaults differ from umap-learn 0.6's, both set through its own options:
+
+- **`init_scale=0.15`** (umap-learn: 1). The layout starts at 0.15 of umap-learn's start size, about the size the
+  0.5 layout starts from. Groups loosely tied to the rest then end next to it, as in umap-learn 0.5, instead of
+  far out; distances between groups are compressed.
+- **`n_epochs` 1200 above 10,000 cells** (umap-learn: 200). It is the fewest epochs at which neighbour
+  preservation stopped changing on all of 19 datasets of 1,600 to 440,000 cells; at 200 it is 3 to 9 % short on
+  the larger ones.
+
+`init_scale=1, n_epochs=200` gives umap-learn 0.6's settings.
 
 ## Threads
 
@@ -48,7 +68,14 @@ baseline x86-64; the fastest one the CPU supports is chosen at run time. `eca_um
 
 ## Differences from umap-learn 0.6
 
-The statistical behaviour is umap-learn's; the implementation differs:
+Besides the two defaults above, one change on purpose:
+
+- The PCA anchor and the coarsest level of the initialization are scaled with one factor for both axes, as
+  umap-learn's own final rescale does; umap-learn scales each axis by itself. When a small group makes up a
+  principal axis on its own, per-axis scaling blows it up: on a lymph node atlas umap-learn put the myeloid cells
+  7 to 10 times as far from the layout's centre as 90 % of the cells.
+
+The rest is implementation:
 
 - Negatives are drawn by hashing (seed, level, epoch, cell, index) instead of shuffled tables.
 - Each edge's schedule is computed in closed form instead of with per-edge counters. The two differ by one
@@ -60,23 +87,34 @@ The statistical behaviour is umap-learn's; the implementation differs:
 
 ## Speed
 
-Rome (EPYC 7502), same graph and parameters (`min_dist` 0.5), timed from Python, one process per run.
-eca-umap at commit 48c1ccd with pinned threads; umap-learn 0.6 and brisc from an earlier job on the same kind
-of node:
+Rome (EPYC 7502), same graph, `min_dist` 0.5, timed from Python, one process per run, pinned threads.
+eca-umap at its defaults (1200 epochs on these three); umap-learn 0.6 and brisc (a Cython port of umap-learn
+0.5's layout) at their own 200 epochs, from an earlier job on the same kind of node:
 
-| data | cells | eca-umap, 1 / 16 threads | umap-learn 0.6, 1 / 16 threads | brisc |
+| data | cells | eca-umap, 1 / 16 threads | umap-learn 0.6, 1 / 16 threads | brisc, 1 thread |
 |---|---|---|---|---|
-| lung zoom-in | 17,756 | 0.89 s / 0.16 s | 8.39 s / 1.01 s | 5.03 s |
-| PBMC68k cross-sample | 67,573 | 3.73 s / 0.38 s | 40.3 s / 3.98 s | 20.5 s |
-| lymph node | 122,695 | 6.88 s / 0.62 s | 73.6 s / 7.10 s | 37.5 s |
+| lung zoom-in | 17,756 | 4.90 s / 0.45 s | 8.39 s / 1.01 s | 5.03 s |
+| PBMC68k cross-sample | 67,573 | 19.9 s / 1.49 s | 40.3 s / 3.98 s | 20.5 s |
+| lymph node | 122,695 | 36.9 s / 2.63 s | 73.6 s / 7.10 s | 37.5 s |
 
-On the lymph node data with all of a node's 8 CPUs: 0.88 s on AMD Siena (EPYC 8224P), 1.80 s on Intel
-Skylake-SP (Xeon Gold 5118). Peak memory on the lymph node data: 90 MB (1 thread) to 125 MB (16 threads) above
-the Python process, against 370 MB for umap-learn.
-Layout quality was compared with umap-learn's own spread over its seeds on five datasets: neighbour
-preservation, cluster purity, distances between cluster centres, span and edge length. eca-umap's mean over 10
-seeds falls inside umap-learn's range over 10 seeds for every dataset and measure (lymph node: 30 seeds against
-20). Every experiment behind these numbers, kept or rejected, is in [docs/experiments.md](docs/experiments.md).
+The time grows with the epochs: with `n_epochs=200`, eca-umap takes 6.88 s / 0.62 s on the lymph node data
+(commit 48c1ccd). The lymph node data with all of a node's 8 CPUs: 4.49 s on AMD Siena (EPYC 8224P), 8.53 s on
+Intel Skylake-SP (Xeon Gold 5118). Peak memory on the lymph node data: 90 MB (1 thread) to 125 MB (16 threads)
+above the Python process, against 370 MB for umap-learn.
+
+## Quality
+
+- **At umap-learn's settings** (`init_scale=1, n_epochs=200`), against umap-learn 0.6 over 10 seeds each on five
+  datasets: eca-umap's mean neighbour preservation and cluster purity fall inside umap-learn's range (on the lymph
+  node data neighbour preservation is above it). The distances between cluster centres are inside or above on
+  four; on the lymph node they are a little lower (0.492 against 0.526, 30 seeds against 20), from the
+  one-factor scaling above.
+- **At the defaults**, against umap-learn 0.6's defaults on 19 datasets of 1,600 to 440,000 cells (3 seeds
+  each): neighbour preservation is higher on 13 of the 14 sets above 10,000 cells (up to 7.9 %) and within 1.6 %
+  elsewhere; cluster purity the same or higher; the distances between cluster centres are less faithful on 15 of
+  19, the price of the compact start.
+
+Every experiment behind these numbers, kept or rejected, is in [docs/experiments.md](docs/experiments.md).
 
 ## Build
 
@@ -84,6 +122,10 @@ seeds falls inside umap-learn's range over 10 seeds for every dataset and measur
 pip install .            # needs g++ with OpenMP, Cython 3, numpy, scipy
 pytest tests             # with umap-learn 0.6 reference values stored in tests/data
 ```
+
+The release wheels come from `tools/build-wheels.sh` (apptainer): `general` builds them in the manylinux_2_28
+image for CPython 3.9 to 3.13; `image` builds one CPython 3.12 wheel in python:3.12-trixie for ECA-RSI's compute
+image, its version marked with the commit (`0.1.0+g<commit>`).
 
 ## License
 

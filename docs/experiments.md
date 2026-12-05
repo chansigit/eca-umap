@@ -631,6 +631,8 @@ optimization neither causes it nor repairs it.
 
 - `recursive_repulsion_strength` 1 instead of 4 at the coarse levels changes nothing. A likely reason, not checked
   level by level: Adam's step hardly depends on the size of a steady force, so a weaker push moves a group as far.
+  (This guess turned out wrong: an optimizer without per-point normalisation keeps the groups as far out. No
+  optimizer moves a group that is out of contact with the rest; see "More compact".)
 - `init="pca"` with Adam halves the reach on lung_zoom and lymph, but 3.9 % and 1.9 % of the cells stay beyond
   3 × r90.
 - `init="spectral"` with Adam was not tried.
@@ -803,11 +805,376 @@ minor-sibling fragments.
 - The islands change on the lymph node only, from 4 to 8. Its myeloid cells go from 92 % in one island (brisc) to
   64 % + 11 % + 8 % noise (before the fix) and 68 % + 11 % + 4 % noise (after; `islands.py`).
 
+## More compact (2026-12-04)
+
+**The request.** The owner looked at the fixed layouts and asked for more: groups loosely tied to the rest should
+sit next to it, in one piece, as in the 0.5 layout. This shrinks distances the data has. For example, the lymph
+node's myeloid cells are 2.4 T–B distances from the T cells in the data and about 1.0 in the 0.5 layout. The owner
+accepted that. The owner also asked why Adam, the better optimizer, should give the worse look.
+
+**Measures.** As in "Groups thrown far from the rest", plus:
+
+- islands: zoom-in's `umap_islands` on the pipeline's Leiden labels;
+- myeloid's largest island: the share of the lymph node's myeloid cells in their largest island (brisc: 92 %).
+
+Seeds 0 to 2 unless said otherwise. Scripts are in the run directory:
+
+- `compact.py`: the variants and their measures;
+- `ecaproto.py`: eca-umap rebuilt from its test hooks, with knobs (at the defaults it was identical to
+  `eca_umap.umap`);
+- `csum.py`: summaries.
+
+The running notes are in compact/NOTES.md.
+
+### The start decides, not the optimizer
+
+Dev partition, 4 CPUs, job 54670120; last row job 54705485. In the table, "cl. 14" is lung_zoom's cluster 14,
+and "largest isl." is the myeloid cells' largest island.
+
+| layout | lung_zoom: reach | cl. 14 | rho | lymph: reach | myeloid | rho | islands | largest isl. |
+|---|---|---|---|---|---|---|---|---|
+| 0.5 layout (spectral init, 0.5 SGD) | 1.22–1.24 | 2.7–3.9 | 0.49–0.50 | 1.47–1.60 | 0.89–0.93 | 0.14–0.17 | 3–5 | 92 % |
+| spectral init alone | 2.18 | 1,552 (rest collapsed) | 0.64 | 3.72 | 0.29 | 0.22 | | |
+| spectral init + Adam | 2.07–2.09 | 10.7–10.9 | 0.59–0.60 | 23.6–24.1 | 0.32 | 0.16–0.17 | 7–8 | 81–92 % |
+| recursive init alone | 3.15–3.27 | 42–44 | 0.60–0.62 | 3.33–3.61 | 2.33–2.40 | 0.48–0.52 | 9–10 | 41–63 % |
+| recursive init + Adam (eca-umap) | 3.56–3.61 | 16.6–16.9 | 0.55–0.56 | 3.08–3.15 | 2.19–2.28 | 0.46–0.51 | 6–8 | 68–77 % |
+| recursive init in the [0, 10] box + 0.5 SGD | 1.23–1.26 | 3.7–4.3 | 0.49–0.50 | 1.36–1.65 | 1.07–1.33 | 0.23–0.30 | 5–6 | 81–92 % |
+| recursive init at Adam's size + 0.5 SGD | 3.75–4.00 | 15.7–16.4 | 0.53–0.57 | 3.02–4.20 | 2.38–2.50 | 0.47–0.52 | 7 | 78 % |
+
+- **The 0.5 SGD follows its start.** From the recursive init shrunk into the 0.5 layout's [0, 10] box, it is as
+  compact as the 0.5 layout. From the same init at the size Adam gets it, it spreads as far as Adam does.
+- **Adam follows its start too.** From the spectral init, it leaves the lymph node's mast cells 11 T–B distances
+  out (reach 24).
+- **The [0, 10] box is a small start.** It holds the recursive init at 0.143 times (lymph) and 0.174 times
+  (lung_zoom) the size Adam starts from, because the far group stretches the box. umap-learn 0.6 rescales the new
+  pipeline's start to a 5–95 % span of 3 × log10(n), about the size of the final layout.
+
+**Optimizer settings that change nothing.** umap-learn 0.6 with the one-factor fix patched in. lung_zoom: job
+54705721. lymph: job 54706926 (compare eca-umap's row above).
+
+| | lung_zoom: reach | cl. 14 | rho | lymph: reach | myeloid | rho |
+|---|---|---|---|---|---|---|
+| Adam | 3.61–3.73 | 16.1–16.2 | 0.55–0.56 | | | |
+| momentum optimizer (no per-point normalisation) | 3.63–3.74 | 16.1–16.2 | 0.54 | 3.13–3.57 | 2.33–2.40 | 0.45–0.50 |
+| Adam, 800 epochs (pruned as for 200) | 3.72–3.81 | 16.2–16.4 | 0.54–0.56 | 2.97–4.16 | 2.35–2.44 | 0.47–0.52 |
+
+The guess in "Groups thrown far from the rest" was that Adam's step hardly depends on the size of a steady force.
+It was wrong:
+
+- an optimizer that does not normalise per point keeps the groups as far out;
+- four times the epochs do not bring them in.
+
+Adam is not at fault.
+
+**Why the start decides** (a likely reason, not measured edge by edge):
+
+- A loosely tied group has few edges to the rest. The lymph node's myeloid and mast cells have 2.9 % of their edge
+  weight there.
+- An edge pulls only the two cells at its ends. A weak edge also fires seldom: its weight's share of the largest,
+  times the epochs.
+- The pulled cell is held by its own group's edges. So the group as a whole hardly moves, and at most its edge
+  cells are drawn out toward the rest. This makes the pieces between the two.
+- Repulsion falls off fast with distance.
+
+So under any optimizer a group ends about where the start puts it. Started small, the groups overlap. They then
+push each other apart only until they stop touching, which is what makes the 0.5 layout compact.
+
+### Ways to a compact start
+
+eca-umap through `ecaproto.py`. Jobs 54706887, 54708590, 54709444 and 54712087.
+
+- **sX** (scale): multiply the rescale's target span by X. This is umap-learn 0.6's own option
+  `init_scale_factor` (default 1).
+- **ng**: the main Adam run with the learning-rate schedule for a rough start (`good_initialization=False`), which
+  takes bigger steps early.
+- **eN**: N main epochs instead of 200. The graph is pruned as for 200.
+- **radC**: pull far cells in. After the recursive init and before the rescale, a cell further than r90 from the
+  median moves to r90 + C·r90·tanh((r − r90)/(C·r90)) on the same ray. So none starts beyond (1 + C)·r90, and
+  nearer cells stay.
+
+The tables below give the range over seeds 0 to 2.
+
+Lymph:
+
+| variant | reach | myeloid | rho | knn | islands | myeloid's largest island |
+|---|---|---|---|---|---|---|
+| 0.5 layout | 1.47–1.60 | 0.89–0.93 | 0.14–0.17 | 0.049–0.050 | 3–5 | 92 % |
+| eca-umap (s1) | 3.08–3.15 | 2.19–2.28 | 0.46–0.52 | 0.047–0.048 | 6–8 | 68–77 % |
+| s0.5 | 3.01–3.06 | 2.03–2.14 | 0.44–0.50 | 0.046–0.047 | 4–5 | 78 % |
+| s0.25 | 1.88–1.96 | 1.51–1.60 | 0.32–0.38 | 0.045–0.046 | 3–5 | 79 % |
+| s0.2 | 1.63–1.70 | 1.38–1.46 | 0.29–0.35 | 0.044–0.045 | 2–3 | 97–100 % |
+| s0.15 | 1.51–1.55 | 1.30–1.39 | 0.27–0.34 | 0.044–0.045 | 2–3 | 97–100 % |
+| s0.1 | 1.42–1.48 | 1.24–1.35 | 0.24–0.32 | 0.044–0.045 | 2–3 | 97–100 % |
+| ng | 3.09–3.12 | 2.20–2.30 | 0.46–0.51 | 0.048–0.049 | 6–7 | 68–78 % |
+| e800 | 3.05–3.33 | 2.19–2.32 | 0.48–0.53 | 0.048–0.049 | 5–7 | 78 % |
+| s0.25 ng | 1.75–1.81 | 1.37–1.47 | 0.26–0.36 | 0.048–0.049 | 5 | 79.5 % |
+| s0.1 ng | 1.41–1.43 | 1.17–1.23 | 0.08–0.33 | 0.046–0.047 | 2–4 | 92–93 % |
+| s0.1 e300 | 1.43–1.51 | 1.24–1.38 | 0.29–0.35 | 0.046 | 3–4 | 92–97 % |
+| s0.1 e400 | 1.45–1.52 | 1.23–1.41 | 0.33–0.37 | 0.047 | 3–4 | 92 % |
+| s0.1 ng e400 | 1.37–1.39 | 1.18–1.23 | 0.12–0.37 | 0.047 | 3–5 | 92–93 % |
+| s0.15 e300 | 1.48–1.55 | 1.28–1.42 | 0.31–0.36 | 0.046 | 3–5 | 92 % |
+| rad0.5 | 1.47–1.50 | 1.15–1.20 | 0.39–0.46 | 0.047–0.048 | 6–7 | 79.5 % |
+| rad0.25 | 1.24–1.29 | 0.98–1.03 | 0.31–0.39 | 0.047–0.048 | 5–6 | 91–92 % |
+| rad0.1 | 1.15–1.18 | 0.88–0.92 | 0.26–0.34 | 0.047–0.048 | 5–6 | 92 % |
+| rad0.25 s0.5 | 1.27–1.34 | 0.96–1.00 | 0.26–0.34 | 0.045–0.046 | 3–4 | 92 % |
+| rad0.25 s0.35 | 1.26–1.37 | 1.04–1.08 | 0.26–0.32 | 0.044–0.046 | 2 | 100 % |
+| rad0.1 s0.5 | 1.19–1.31 | 0.89–0.93 | 0.23–0.31 | 0.045–0.046 | 2–4 | 92–100 % |
+
+lung_zoom:
+
+| variant | reach | cl. 14 | rho | knn | islands |
+|---|---|---|---|---|---|
+| 0.5 layout | 1.22–1.24 | 2.7–3.9 | 0.49–0.50 | 0.165 | |
+| eca-umap (s1) | 3.56–3.61 | 16.6–16.9 | 0.55–0.56 | 0.158–0.161 | 3–4 |
+| s0.5 | 2.73–2.77 | 8.1–8.3 | 0.52–0.55 | 0.155–0.158 | 3 |
+| s0.25 | 1.62–1.66 | 4.1–4.3 | 0.43–0.51 | 0.156–0.157 | 2–3 |
+| s0.2 | 1.40–1.43 | 3.45–3.6 | 0.40–0.47 | 0.155–0.157 | 1–3 |
+| s0.15 | 1.28–1.29 | 3.0–3.2 | 0.38–0.43 | 0.155–0.158 | 1–2 |
+| s0.1 | 1.22–1.27 | 2.7–2.9 | 0.38–0.42 | 0.155–0.156 | 1–2 |
+| ng | 3.52–3.58 | 16.7–17.0 | 0.53–0.55 | 0.159–0.162 | 2–4 |
+| e800 | 3.71–3.81 | 16.7–17.0 | 0.54–0.57 | 0.161–0.163 | 2–3 |
+| s0.25 ng | 1.55–1.56 | 4.5–4.6 | 0.42–0.50 | 0.158–0.161 | 2–3 |
+| s0.1 ng | 1.24–1.29 | 3.1–3.3 | 0.38–0.42 | 0.159–0.161 | 2–3 |
+| s0.1 e300 | 1.21–1.23 | 2.9–3.2 | 0.41–0.44 | 0.158–0.160 | 1–2 |
+| s0.1 e400 | 1.20–1.22 | 3.05–3.29 | 0.42–0.46 | 0.158–0.162 | 1–3 |
+| s0.15 e300 | 1.23–1.26 | 3.2–3.4 | 0.41–0.45 | 0.158–0.161 | 1–2 |
+| rad0.5 | 1.75–1.79 | 8.0–8.2 | 0.55–0.56 | 0.157–0.160 | 2–3 |
+| rad0.25 | 1.47–1.51 | 6.7–6.8 | 0.55 | 0.154–0.160 | 2–3 |
+| rad0.1 | 1.30–1.35 | 5.9–6.0 | 0.54 | 0.157–0.159 | 2–3 |
+| rad0.25 s0.5 | 1.26–1.31 | 3.5 | 0.46–0.49 | 0.155–0.156 | 3 |
+| rad0.25 s0.35 | 1.22–1.28 | 2.8–2.9 | 0.37–0.45 | 0.154–0.157 | 1–2 |
+| rad0.1 s0.5 | 1.22–1.26 | 3.2 | 0.44–0.47 | 0.155–0.157 | 3 |
+
+pbmc_cross:
+
+| variant | reach | rho | knn | islands |
+|---|---|---|---|---|
+| 0.5 layout | 1.43–1.50 | 0.40–0.43 | | |
+| eca-umap (s1) | 2.14–2.35 | 0.48–0.52 | 0.033 | 5–6 |
+| s0.5 | 1.51–1.61 | 0.24–0.36 | 0.032–0.033 | 5 |
+| s0.25 | 1.35–1.42 | 0.24–0.32 | 0.032–0.033 | 4–5 |
+| s0.2 | 1.34–1.43 | 0.22–0.32 | 0.032–0.033 | 4–5 |
+| s0.15 | 1.34–1.44 | 0.15–0.31 | 0.032–0.033 | 3–5 |
+| s0.1 | 1.35–1.44 | 0.17–0.30 | 0.032–0.033 | 4–5 |
+| ng | 2.0–2.2 | 0.46–0.51 | 0.033–0.034 | 5–6 |
+| e800 | 1.95–1.96 | 0.42–0.51 | 0.033–0.034 | 5 |
+| s0.25 ng | 1.30–1.34 | 0.21–0.33 | 0.033–0.034 | 5 |
+| s0.1 ng | 1.23–1.33 | 0.22–0.29 | 0.033–0.034 | 5 |
+| s0.1 e300 | 1.35–1.50 | 0.25–0.36 | 0.032–0.034 | 5 |
+| s0.1 e400 | 1.38–1.52 | 0.29–0.40 | 0.032–0.034 | 5 |
+| s0.1 ng e400 | 1.24–1.39 | 0.28–0.35 | 0.033 | 5 |
+| s0.15 e300 | 1.31–1.46 | 0.24–0.37 | 0.032–0.034 | 5 |
+| rad0.5 | 1.62–1.80 | 0.36–0.42 | 0.033–0.034 | 5 |
+| rad0.25 | 1.47–1.62 | 0.30–0.39 | 0.033–0.034 | 5 |
+| rad0.1 | 1.38–1.44 | 0.26–0.35 | 0.033 | 5 |
+| rad0.25 s0.5 | 1.33–1.38 | 0.15–0.33 | 0.032–0.033 | 4–5 |
+| rad0.25 s0.35 | 1.27–1.35 | 0.14–0.32 | 0.032–0.033 | 4–5 |
+| rad0.1 s0.5 | 1.20–1.37 | 0.11–0.29 | 0.032–0.033 | 4–5 |
+
+umap-learn 0.6 with the same start sizes (job 54706926) gives the same as eca-umap. For example, on the lymph
+node `init_scale_factor` 0.25 gives reach 1.99–2.07 and myeloid 1.57–1.71, and 0.1 gives 1.42–1.48 and
+1.26–1.41.
+
+**Placing the coarsest level differently** changes the start too (umap-learn 0.6 patched, `basepatch.py`):
+
+- the coarsest level pulled in radially (beyond r90 into 1.5 r90): lymph reach 1.63–1.84, myeloid 1.24–1.31, but 7
+  islands and 79 % of the myeloid cells in their largest; lung_zoom reach 1.66–1.84, cluster 14 at 8.0–8.8;
+- the coarsest level from its graph's spectral layout: lymph reach 1.10, myeloid 0.39–0.40, rho 0.08–0.12, so the
+  groups are pulled into the middle of the rest; lung_zoom reach 1.20–1.38, cluster 14 at 4.2–5.8, rho 0.37–0.39.
+
+What the variants show:
+
+- **The start size alone** gives the compact look from about 0.2 down, with the myeloid cells in one piece (97 to
+  100 % in one island). It costs knn: 0.044–0.045 on the lymph node, below umap-learn's new-layout range of
+  0.0458–0.0477 (20 seeds).
+- **More epochs from the small start** bring knn back (s0.15 e300: 0.046) and raise rho a little. At the full
+  start size more epochs change nothing.
+- **ng** brings knn back as well, but rho becomes erratic (lymph s0.1 ng: 0.08–0.33).
+- **Pulling far cells in** alone puts the group in one piece and keeps knn. But the group still starts outside the
+  rest, and a gap stays between them in the pictures. pbmc3k looks the same under every variant.
+- **Pull-in plus a moderate shrink** (rad0.25 s0.5) looks compact without extra epochs, but knn is again at or
+  below the bottom of the range (0.045–0.046).
+
+Review figures in the run directory: `figs/umap-compact.png` (s1, s0.5, s0.25, s0.1), `umap-compact2.png` (rad0.25,
+rad0.5, s0.15 e300) and `umap-compact3.png` (the combinations), each next to the 0.5 layout. By eye, s0.15 e300
+looks most like the 0.5 layout: on the lymph node the myeloid, NK/ILC and plasma cells lie against the body, and
+lung_zoom's cluster 14 touches it.
+
+### The choice
+
+The default becomes **init_scale 0.15 with 300 epochs above 10,000 cells**:
+
+- Both are umap-learn 0.6 options (`init_scale_factor`, `n_epochs`), so the algorithm stays umap-learn's.
+- 0.15 is about the size the 0.5 layout starts from (0.143 and 0.174 times above), which is the cause of its
+  compactness.
+- The pull-in is dropped: at 0.15 nothing starts far out anyway.
+- Up to 10,000 cells the epochs stay at 500. pbmc3k at 0.15 looked as before even with 300.
+- The graph is pruned for 300 epochs, as umap-learn does when given `n_epochs=300`.
+- `init_scale` is a new keyword: `init_scale=1, n_epochs=200` are umap-learn 0.6's settings.
+
+**The 300 epochs were hand-picked** (enough to bring knn back into umap-learn's range at one dataset); the owner
+rejected that, see "Epochs by convergence", which also has the evaluation of the defaults as released.
+
+Two candidates evaluated before that decision, 10 seeds each (job 54718989 and 54719055, `eval/radlong.json`,
+`eval/ul_pbmc3k.json`):
+
+- **rad0.25 s0.5 with more epochs** ("long"): knn back in range (lymph 0.046–0.048, lung_zoom 0.154–0.162), reach
+  1.20–1.46 on all six datasets, but rho as low as the small start's (lymph 0.23–0.38) and 3–6 islands on the lymph
+  node. No gain over the plain small start, and it needs the pull-in, which is not umap-learn's; dropped.
+- **umap-learn 0.6 at init_scale_factor 0.15 on pbmc3k**: knn 0.0947–0.1003, purity 0.962–0.967, 2–3 islands, as
+  eca-umap at the same settings: the small start is umap-learn's own behaviour, not ours.
+
+## Epochs by convergence (2026-12-04)
+
+The owner: the number of epochs should not be set by hand but by where the layout stops changing, measured on
+more datasets; speed does not matter for this.
+
+**Setup.** Run directory `sweep/` (`sweep.py`, `make_release.py`, `sweep_table.py`, `convsum.py`; jobs
+54735006–54735172, one per dataset, 8 CPUs, any CPU family). 19 datasets: the six benchmark sets and 13 released
+eca-rsi results from the display zone, chosen across size, species and technology (Tabula Sapiens, HCL, Tabula Muris,
+3CA tumours, the Fu meniscus atlas, Parse, PanSci). For a release: X = `X_pca_harmony`, the graph, Leiden r1.0 and
+brisc's UMAP from `cellgraph.graph(X, 15)` as msp integrate builds them, knn's reference table from brisc's search.
+Per dataset: `eca_umap.umap` (min_dist 0.5) at init_scale 0.15 and 1, n_epochs 100, 200, 300, 500, 800, 1200 and
+2000, seeds 0–2, the graph pruned for each E as umap-learn does when given n_epochs (as the product would run).
+
+**Criterion.** A measure has converged at E when its seed mean at E and at every larger E up to 1200 is within two
+seed standard deviations (pooled over E) of its mean at 2000.
+
+| | |
+|---|---|
+| knn short of 2000, worst dataset per size class, start 0.15 | 200 / 300 / 500 / 800 / 1200 epochs |
+| up to 10,000 cells (5 sets) | −2.6 / −1.7 / −1.4 / −0.6 / −0.7 % |
+| 10,000–100,000 (9 sets) | −11.3 / −7.3 / −3.2 / −2.1 / −1.1 % |
+| over 100,000 (5 sets) | −18.4 / −11.2 / −6.2 / −3.1 / −1.3 % |
+
+| data | cells | source | knn at 2000 (0.15) | knn short of 2000 at 200 / 300 / 500 / 800 / 1200, start 0.15 | converged from (0.15 / 1) | islands at 300 / 1200 / 2000 (0.15) |
+|---|---|---|---|---|---|---|
+| ts_kidney | 1,593 | tabula-sapiens-clean/Kidney/gen1 | 0.3172 | -0.5 % / +0.5 % / +0.1 % / -0.2 % / +0.4 % | 200 / 200 | 2.0 / 2.0 / 2.0 |
+| pbmc3k | 2,638 | benchmark | 0.0976 | +1.2 % / +0.9 % / +0.6 % / -0.2 % / -0.7 % | 100 / 100 | 3.0 / 3.0 / 3.0 |
+| hcl_marrow | 5,004 | hcl/AdultBoneMarrow/gen1 | 0.1296 | -1.3 % / -0.5 % / -1.4 % / -0.4 % / -0.3 % | 200 / 100 | 4.0 / 3.3 / 3.3 |
+| tm_spleen | 7,163 | tabula-muris-drop/Spleen/gen1 | 0.1137 | -1.1 % / -0.7 % / -0.4 % / -0.6 % / +0.3 % | 200 / 100 | 6.0 / 6.0 / 6.0 |
+| neftel_brain | 7,621 | 3ca/Neftel2019_brain/gen2-20260917 | 0.2873 | -2.6 % / -1.7 % / -1.1 % / -0.3 % / -0.1 % | 500 / 500 | 8.0 / 9.0 / 9.0 |
+| lung_zoom | 17,756 | benchmark | 0.1624 | -3.9 % / -1.3 % / -1.4 % / -0.6 % / -0.1 % | 300 / 500 | 2.0 / 2.7 / 2.0 |
+| ts_heart | 17,874 | tabula-sapiens-clean/Heart/Heart-ts-20261028 | 0.1929 | -6.1 % / -0.9 % / -0.3 % / -0.4 % / -0.1 % | 300 / 300 | 8.0 / 8.3 / 8.3 |
+| fu_meniscus | 26,722 | chondroatlas/05_Fuetal/05_Fuetal-12lib-20261025 | 0.0995 | -2.2 % / -0.9 % / -0.3 % / +0.8 % / +0.3 % | 200 / 300 | 5.0 / 6.3 / 6.0 |
+| bischoff_lung | 43,219 | 3ca/Bischoff2021_lung/gen2-20260917 | 0.1286 | -7.4 % / -3.4 % / -1.9 % / -1.6 % / -1.1 % | 800 / 1200 | 10.7 / 12.0 / 11.0 |
+| pbmc_T | 57,592 | benchmark | 0.0184 | -0.4 % / -0.3 % / +2.0 % / +1.9 % / +0.8 % | 100 / 100 | 1.0 / 1.0 / 1.0 |
+| ts_spleen | 57,654 | tabula-sapiens-clean/Spleen/Spleen-ts-20261028 | 0.1193 | -9.9 % / -6.1 % / -2.6 % / -2.1 % / -0.4 % | 1200 / 500 | 4.7 / 7.3 / 8.7 |
+| lung_cross | 58,712 | benchmark | 0.1558 | -10.5 % / -7.3 % / -2.8 % / -1.1 % / +0.0 % | 800 / 500 | 2.3 / 5.0 / 6.0 |
+| pbmc_cross | 67,573 | benchmark | 0.0330 | -2.2 % / -0.4 % / -0.8 % / -0.6 % / +0.6 % | 200 / 800 | 5.0 / 5.0 / 5.0 |
+| parse_brain_f | 86,252 | parse-5M/brain_female/brain_female-b2-20261007 | 0.0980 | -11.3 % / -6.4 % / -3.2 % / -1.1 % / -0.1 % | 800 / 800 | 24.3 / 24.3 / 25.7 |
+| lymph | 122,695 | benchmark | 0.0483 | -8.1 % / -5.1 % / -1.2 % / -0.5 % / -0.4 % | 500 / 300 | 4.3 / 5.0 / 6.0 |
+| pansci_liver | 157,916 | mouse-pansci/liver_Prkdc/liver_Prkdc-b1-20261006 | 0.0184 | -2.3 % / -1.2 % / -0.6 % / -0.5 % / -0.5 % | 300 / 100 | 7.0 / 6.3 / 7.0 |
+| parse_heart_f | 214,708 | parse-5M/heart_female/heart_female-b2-20261007 | 0.0420 | -14.0 % / -8.1 % / -5.6 % / -3.1 % / -1.3 % | 1200 / 500 | 14.0 / 15.0 / 15.3 |
+| parse_kidney_f | 357,569 | parse-5M/kidney_female/kidney_female-b2-20261007 | 0.0306 | -18.4 % / -11.2 % / -6.2 % / -3.1 % / -1.3 % | 1200 / 2000 | 9.7 / 12.7 / 13.7 |
+| pansci_kidney | 438,842 | mouse-pansci/kidney_Rag/kidney_Rag-b3-20261008 | 0.0204 | -9.4 % / -6.7 % / -2.7 % / -1.2 % / -0.1 % | 800 / 200 | 8.3 / 10.0 / 10.0 |
+
+What the sweep shows:
+
+- **The local structure converges, later than 300.** At start 0.15 knn has converged by 500 epochs on every set up
+  to 10,000 cells, by 800 on 16 of the 19 and by 1200 on all. At start 1 too, except parse_kidney_f (−2.2 % at 1200,
+  the seeds agree to 0.0003 there).
+- **Need depends on the data, not only on its size.** pbmc_T (57,592 cells) is converged at 100 epochs, Bischoff's
+  lung (43,219) at 800.
+- **umap-learn's own 200 epochs are not converged either.** At start 1 the larger sets are 3–9 % short of 2000.
+- **The small start costs nothing locally once converged.** At 2000 epochs knn at start 0.15 and 1 differ by less
+  than 0.001 on every set.
+- **The whole layout never stops changing.** The span grows with every step of E (parse_brain_f: 16.7 at 300, 25.2
+  at 2000), the groups keep moving apart and the zoom-in islands increase (lymph 4.3 / 5.0 / 6.0 at 300 / 1200 /
+  2000, ts_spleen 4.7 / 7.3 / 8.7, lung_cross 2.3 / 5.0 / 6.0); lymph's reach 1.53 / 1.70 / 1.86. More epochs: more
+  accurate locally, less compact. Purity settles by about 500; rho moves within its seed noise.
+- **Time** is proportional to E: lymph at 8 threads 1.4 s for 300 epochs, 5.0 s for 1200; pansci_kidney (438,842
+  cells) 7.2 s and 26.6 s.
+
+The 2D-neighbourhood overlap with the 2000-epoch layout (`sweep_table.py`, `same` against two seeds' `floor`) was
+computed as a direct convergence measure but not used for the criterion: two seeds at 2000 epochs share 14–81 % of
+their 15 nearest neighbours in 2D, and only 14–25 % on pbmc_T, pbmc_cross, lymph, pansci_liver and parse_heart_f,
+where cells inside a dense cluster are placed arbitrarily, so it separates little.
+
+**Continuing a run ("increment until enough"),** the owner's question: not equivalent to a longer run under
+umap-learn's schedule. Adam's learning rate (good initialisation) falls from 0.5 to 0.1 over min(100, E/8) warm-up
+epochs, then linearly from 0.2 to 0.05 over the rest, so every epoch's step depends on E. (Adam ends at 0.05, not
+at 0 as the 0.5 SGD does.) A run that can continue would need another schedule (a constant-rate trunk with
+checkpoints and a short decay from the chosen one); not tried, worth it only if one E cannot serve all data.
+
+**Decision** (owner, 2026-12-04): 500 epochs up to 10,000 cells (unchanged), 1200 above, the least E at which knn
+has converged on all 19 sets; the price is a less compact layout than at 300 (about one or two more islands), to be
+checked with the review figures at 1200. The default is on dev (`src/api.cpp`); suite 21 passed, 1 skipped.
+
+Review figure (run dir `figs/umap-e1200.png`, seed 0 of the sweep's layouts, against the 0.5 layout and 300 epochs):
+pbmc3k (500 epochs) looks as at 300. Lung zoom-in at 1200 looks as at 300 (far cluster beside the body, islands
+seed 0: 2 at 300, 3 at 1200). Lymph node is where 1200 costs: the B cells' lower lobe comes off as its own piece
+(at 300 and in the 0.5 layout it touches the rest), the stromal strands move further out (islands seed 0: 3 at 300,
+5 at 1200; span 14.9 -> 17.3, seed means). Owner to judge.
+
+### The defaults as released (0.1.0)
+
+init_scale 0.15, 500 epochs up to 10,000 cells and 1200 above; the owner accepted the look of the review figure.
+
+**Against umap-learn 0.6's defaults** (start 1; 500 epochs up to 10,000 cells, 200 above), from the sweep (seed
+means of 3; same graphs):
+
+| data | cells | knn new / umap-learn | purity | rho | span | islands |
+|---|---|---|---|---|---|---|
+| ts_kidney | 1,593 | 0.3175 / 0.3151 | 0.791 / 0.784 | 0.705 / 0.926 | 10.7 / 16.7 | 2.0 / 2.0 |
+| pbmc3k | 2,638 | 0.0982 / 0.0988 | 0.967 / 0.967 | 0.407 / 0.390 | 10.4 / 11.1 | 3.0 / 3.0 |
+| hcl_marrow | 5,004 | 0.1278 / 0.1284 | 0.968 / 0.967 | 0.440 / 0.403 | 12.1 / 12.7 | 3.7 / 3.7 |
+| tm_spleen | 7,163 | 0.1132 / 0.1128 | 0.936 / 0.936 | 0.510 / 0.638 | 13.2 / 15.6 | 6.0 / 6.0 |
+| neftel_brain | 7,621 | 0.2841 / 0.2857 | 0.990 / 0.990 | 0.626 / 0.705 | 18.3 / 20.5 | 9.0 / 9.0 |
+| lung_zoom | 17,756 | 0.1622 / 0.1593 | 0.827 / 0.822 | 0.513 / 0.556 | 16.1 / 16.4 | 2.7 / 3.7 |
+| ts_heart | 17,874 | 0.1927 / 0.1856 | 0.888 / 0.855 | 0.599 / 0.541 | 20.4 / 17.5 | 8.3 / 8.0 |
+| fu_meniscus | 26,722 | 0.0998 / 0.0981 | 0.888 / 0.885 | 0.682 / 0.683 | 17.0 / 15.3 | 6.3 / 5.0 |
+| bischoff_lung | 43,219 | 0.1272 / 0.1240 | 0.986 / 0.983 | 0.346 / 0.598 | 23.1 / 18.8 | 12.0 / 10.7 |
+| pbmc_T | 57,592 | 0.0185 / 0.0184 | 0.944 / 0.939 | 0.825 / 0.919 | 9.8 / 14.0 | 1.0 / 2.0 |
+| ts_spleen | 57,654 | 0.1189 / 0.1146 | 0.961 / 0.958 | 0.377 / 0.546 | 21.6 / 20.3 | 7.3 / 7.3 |
+| lung_cross | 58,712 | 0.1559 / 0.1468 | 0.930 / 0.924 | 0.352 / 0.421 | 21.8 / 19.2 | 5.0 / 2.7 |
+| pbmc_cross | 67,573 | 0.0332 / 0.0331 | 0.937 / 0.932 | 0.358 / 0.497 | 15.2 / 16.5 | 5.0 / 5.3 |
+| parse_brain_f | 86,252 | 0.0980 / 0.0922 | 0.964 / 0.961 | 0.339 / 0.420 | 22.7 / 19.0 | 24.3 / 23.7 |
+| lymph | 122,695 | 0.0482 / 0.0477 | 0.855 / 0.857 | 0.351 / 0.496 | 17.3 / 19.8 | 5.0 / 7.0 |
+| pansci_liver | 157,916 | 0.0183 / 0.0186 | 0.978 / 0.977 | 0.497 / 0.705 | 13.8 / 16.3 | 6.3 / 7.3 |
+| parse_heart_f | 214,708 | 0.0415 / 0.0392 | 0.935 / 0.935 | 0.351 / 0.358 | 20.7 / 19.1 | 15.0 / 13.3 |
+| parse_kidney_f | 357,569 | 0.0302 / 0.0280 | 0.980 / 0.978 | 0.117 / 0.020 | 20.5 / 19.2 | 12.7 / 11.7 |
+| pansci_kidney | 438,842 | 0.0204 / 0.0203 | 0.888 / 0.859 | 0.277 / 0.505 | 17.8 / 19.6 | 10.0 / 9.3 |
+
+- **knn** above 10,000 cells is higher on 13 of 14 sets (up to +7.9 %, parse_kidney_f; pansci_liver −1.6 %); up to
+  10,000 cells within −0.6 % to +0.8 %. umap-learn's 200 epochs are where it stops short (above).
+- **rho** (distances between cluster centres) is lower on 15 of 19: the compact start pulls loosely tied groups
+  in, which is the point; the owner accepted that the true distances are compressed.
+- **Purity** is the same within 0.002 or higher (ts_heart +0.033, pansci_kidney +0.029). The span and the islands
+  go either way.
+- Lymph node, 1200 epochs (seeds 0–2): the myeloid cells 92 % in one island, as at 300; mast cells a little further
+  out (1.80–1.95 against 1.68–1.78 at 300).
+
+**eca-rsi's steps that read the layout** (`downstream2.py`, job 54755722, seed 0; eca-rsi unchanged): zoom-in
+islands and standissect fragments ("minor siblings") on the pipeline's Leiden r1.0:
+
+| data | islands brisc / 300 / 1200 | fragments brisc / 300 / 1200 |
+|---|---|---|
+| lung_zoom | 4 / 2 / 3 | 24 / 20 / 23 |
+| pbmc_T | 1 / 1 / 1 | 13 / 16 / 13 |
+| lung_cross | 5 / 3 / 6 | 26 / 38 / 28 |
+| pbmc_cross | 5 / 5 / 5 | 21 / 21 / 14 |
+| lymph | 4 / 3 / 5 | 47 / 48 / 49 |
+
+At 1200 both stay near brisc's, the layout production makes now.
+
+**Speed** (Rome, EPYC 7502, from Python, one process per run, job 54755723; 1 / 16 threads): lung_zoom 4.90 /
+0.45 s, pbmc_cross 19.9 / 1.49 s, lymph 36.9 / 2.63 s. Lymph with all 8 CPUs of a job: Siena (EPYC 8224P) 4.49 s,
+Skylake-SP (Gold 5118) 8.53 s (jobs 54755749, 54755751); at one thread 33.0 s and 54.2 s. Time grows with the
+epochs: against 200 epochs about 5 times (lymph 16 threads 0.62 s at 48c1ccd). At one thread on the lymph node it
+is now about brisc's 37.5 s; with 8 or 16 threads 4 to 14 times faster. Making it faster again means fewer epochs:
+stopping each run where its own layout has converged (a schedule that does not depend on E) is the open lead.
+
+The kernels did not change (only the default epochs), so the per-CPU suite runs before it (jobs 54723734,
+54723739, 54723744: every kernel each CPU can run, 21 passed, 1 skipped) still hold; the suite on dev after the
+change: 21 passed, 1 skipped.
+
 ## Open
 
-- **Groups thrown far from the rest** (section above). The exaggeration is fixed on dev (not yet on main). Whether
-  the new layout's look, with groups at their true distance, suits eca-rsi is the owner's decision; nothing is
-  integrated until then.
+- **Epochs by convergence per run.** The epochs a set needs do not follow its size (pbmc_T 100, ts_spleen 1200 at
+  about the same size), so 1200 for all is set by the slowest. A schedule with a constant-rate trunk, a check of the
+  local structure during the run and a short cool-down could stop each run when it has converged; it is a new
+  schedule and would need the sweep again. Not started.
 
 - **STLI.** Mostly gone with n1 (4.7e7 left on lymph at one thread). The rest is probably the last blocks of the
   force loop, loaded 8 at a time right after the scalar copies and the padding wrote them. p2 suggests that moving
