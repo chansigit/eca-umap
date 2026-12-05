@@ -338,3 +338,105 @@ def test_huge_coordinates_give_a_finite_anchor():
     # both brought to the same magnitude by an exact power of 2: the same layout
     big = eca_umap.umap(X.astype(np.float64) * 2.0**140, graph=G)
     assert np.array_equal(big, eca_umap.umap(X.astype(np.float64) * 2.0**-140, graph=G))
+
+
+# ---------------------------------------------------------------- the CUDA path (skipped without a CUDA device)
+cuda = pytest.mark.skipif(not eca_umap.gpu_info()[0], reason="needs a CUDA device")
+
+
+def separated(Y, lab):
+    c = np.stack([Y[lab == k].mean(0) for k in range(3)])
+    spread = max(np.percentile(np.linalg.norm(Y[lab == k] - c[k], axis=1), 95) for k in range(3))
+    return min(np.linalg.norm(c[i] - c[j]) for i in range(3) for j in range(i + 1, 3)) > 2 * spread
+
+
+@cuda
+def test_cuda_graph_and_coarsening_match_the_cpu():
+    G0 = eca_umap.fuzzy_graph(F["knn_idx"], F["knn_dist"])
+    G1 = eca_umap.fuzzy_graph(F["knn_idx"], F["knn_dist"], device="cuda")
+    assert np.array_equal(G0.indptr, G1.indptr) and np.array_equal(G0.indices, G1.indices)
+    np.testing.assert_array_max_ulp(G1.data, G0.data, 1)  # the device's float64 exp
+    C = _core._coarsen(np.asarray(F["G_ptr"], np.int64), F["G_idx"].astype(np.int32), F["G_w"], None,
+                       int(F["parts"]), 1, 1, 1)
+    assert np.array_equal(C["labels"], F["labels"])
+    for (p, i, w), key in ((C["S"], "S"), (C["T"], "T")):
+        assert np.array_equal(p, F[f"{key}_ptr"]) and np.array_equal(i, F[f"{key}_idx"])
+        assert np.array_equal(w, F[f"{key}_w"])
+
+
+@cuda
+@pytest.mark.parametrize("nsel", [200_000, 700])  # 700: hard negatives from a window, the adaptive scale
+def test_cuda_blobs_are_separated_and_repeat(nsel):
+    X, lab = blobs(3000, sep=10.0)
+    idx, dist = knn(X, 15)
+    Y = eca_umap.umap(X, knn_indices=idx, knn_dists=dist, negative_selection_range=nsel, device="cuda")
+    assert Y.shape == (3000, 2) and Y.dtype == np.float32 and np.isfinite(Y).all()
+    assert separated(Y, lab)
+    assert np.array_equal(Y, eca_umap.umap(X, knn_indices=idx, knn_dists=dist, negative_selection_range=nsel,
+                                           device="cuda"))
+
+
+@cuda
+def test_cuda_from_knn_table_equals_from_graph():
+    X, _ = blobs(1500)
+    idx, dist = knn(X, 15)
+    Y1 = eca_umap.umap(X, knn_indices=idx, knn_dists=dist, seed=2, device="cuda")
+    Y2 = eca_umap.umap(X, graph=eca_umap.fuzzy_graph(idx, dist, device="cuda"), seed=2, device="cuda")
+    assert np.array_equal(Y1, Y2)
+
+
+@cuda
+def test_cuda_isolated_nodes_get_nan():
+    X, _ = blobs(2000)
+    G = graph_of(X).tolil()
+    G[0, :] = 0
+    G[:, 0] = 0
+    G = G.tocsr()
+    G.eliminate_zeros()
+    Y = eca_umap.umap(X, graph=G, device="cuda")
+    assert np.isnan(Y[0]).all() and np.isfinite(Y[1:]).all()
+
+
+@cuda
+@pytest.mark.parametrize("n", [40, 1024, 1025, 2100])
+def test_cuda_sizes(n):
+    X, _ = blobs(n, dim=6)
+    idx, dist = knn(X, min(15, n))
+    Y = eca_umap.umap(X, knn_indices=idx, knn_dists=dist, device="cuda")
+    assert Y.shape == (n, 2) and np.isfinite(Y).all()
+
+
+@cuda
+def test_cuda_takes_int32_and_checks_the_table_on_the_device():
+    X, _ = blobs(1500)
+    idx, dist = knn(X, 15)
+    Y = eca_umap.umap(X, knn_indices=idx, knn_dists=dist, device="cuda")
+    assert np.array_equal(Y, eca_umap.umap(X, knn_indices=idx.astype(np.int32), knn_dists=dist, device="cuda"))
+    G = eca_umap.fuzzy_graph(idx.astype(np.int32), dist, device="cuda")
+    assert (G != eca_umap.fuzzy_graph(idx, dist, device="cuda")).nnz == 0
+
+    def broken(what):
+        i, d = idx.copy(), dist.copy()
+        if what == "big":
+            i[700, 3] = 1500
+        elif what == "small":
+            i[5, 2] = -2
+        elif what == "nan":
+            d[1499, 1] = np.nan
+        elif what == "inf":
+            d[0, 14] = np.inf
+        elif what == "negative":
+            d[9, 9] = -0.5
+        else:
+            i[20, 5] = i[20, 4]
+        return i, d
+
+    for what, words in (("big", "lie in"), ("small", "lie in"), ("nan", "finite"), ("inf", "finite"),
+                        ("negative", "non-negative"), ("twice", "twice")):
+        i, d = broken(what)
+        for dev in ("cpu", "cuda"):  # the same words on both
+            for ii in (i, i.astype(np.int32)):
+                with pytest.raises(ValueError, match=words):
+                    eca_umap.fuzzy_graph(ii, d, device=dev)
+                with pytest.raises(ValueError, match=words):
+                    eca_umap.umap(X, knn_indices=ii, knn_dists=d, device=dev)

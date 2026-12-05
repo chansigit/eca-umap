@@ -195,7 +195,8 @@ void procrustes(const float* anchor, const float* xy, i64 m, float rot[4]);
 // From a kNN table (n x k). fix_self: the table has no self column; each row gets itself first (distance 0).
 Csr fuzzy_graph(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self, int threads);
 // The same on the GPU (src/cuda/graph.cu).
-Csr gpu_fuzzy_graph(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self);
+// knn_idx: int32 (idx32) or int64; checked on the device (indices in [-1, n), distances finite, >= 0)
+Csr gpu_fuzzy_graph(i64 n, int k, const void* knn_idx, bool idx32, const float* knn_dist, bool fix_self);
 
 // ---------------------------------------------------------------- whole layout
 inline int default_epochs(i64 n) { return n <= 10000 ? 500 : 1200; }  // umap-learn: 200
@@ -220,12 +221,16 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
 InitParams init_params(const UmapParams& p);
 LayoutParams layout_params(const UmapParams& p, int E);
 void scale_start(float* xy, i64 n, const UmapParams& p);
+void centre_start(float* xy, i64 n);
+i64 quantile_rank(double qq, i64 n);
+double quantile_of(double qq, i64 n, double a, double b);
+void apply_start_scale(float* xy, i64 n, const double sp[2], const UmapParams& p);
 void write_out(const float* xy, const char* isolated, i64 n, float* out);
 // After umap()'s pruning, on the GPU (src/cuda/umap.cu); from a kNN table on the GPU throughout (graph and pruning
 // there too).
 void gpu_umap_pruned(const Csr& g, const std::vector<char>& isolated, const float* anchor, const i64* sample, i64 m,
                      const UmapParams& p, int E, float* out);
-void gpu_umap_knn(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self, const float* anchor,
+void gpu_umap_knn(i64 n, int k, const void* knn_idx, bool idx32, const float* knn_dist, bool fix_self, const float* anchor,
                   const i64* sample, i64 m, const UmapParams& p, float* out);
 
 // ---------------------------------------------------------------- kernels (one build per CPU family)

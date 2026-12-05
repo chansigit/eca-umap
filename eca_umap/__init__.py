@@ -90,7 +90,7 @@ def fuzzy_graph(knn_indices, knn_dists, *, fix_self_nn=False, num_threads=1, dev
     num_threads = _count("num_threads", num_threads, 1)
     if device not in ("cpu", "cuda"):
         raise ValueError('device must be "cpu" or "cuda"')
-    knn_indices, knn_dists = _knn_table(knn_indices, knn_dists)
+    knn_indices, knn_dists = _knn_table(knn_indices, knn_dists, device)
     ptr, idx, w = _core.fuzzy_graph_csr(
         knn_indices, knn_dists, bool(fix_self_nn), num_threads, 1 if device == "cuda" else 0
     )
@@ -98,12 +98,15 @@ def fuzzy_graph(knn_indices, knn_dists, *, fix_self_nn=False, num_threads=1, dev
     return sp.csr_matrix((w, idx, ptr), shape=(n, n))
 
 
-def _knn_table(knn_indices, knn_dists):
-    """The kNN table as contiguous int64 / float32 arrays, checked as fuzzy_graph's docstring says."""
+def _knn_table(knn_indices, knn_dists, device="cpu"):
+    """The kNN table as contiguous int64 / float32 arrays, checked as fuzzy_graph's docstring says. For the CUDA
+    device int32 indices stay int32 and the values are checked there (no widening copy, no scans of the table)."""
     knn_indices = np.asarray(knn_indices)
     if not np.issubdtype(knn_indices.dtype, np.integer):
         raise TypeError("knn_indices must be an integer array")
-    knn_indices = np.ascontiguousarray(knn_indices, dtype=np.int64)
+    cuda = device == "cuda"
+    keep = cuda and (knn_indices.dtype == np.int32 or knn_indices.dtype == np.int64)
+    knn_indices = np.ascontiguousarray(knn_indices, dtype=knn_indices.dtype if keep else np.int64)
     knn_dists = np.ascontiguousarray(knn_dists, dtype=np.float32)
     if knn_indices.ndim != 2 or knn_indices.shape != knn_dists.shape:
         raise ValueError(
@@ -114,6 +117,8 @@ def _knn_table(knn_indices, knn_dists):
         raise ValueError("the kNN table needs at least one column")
     if n > MAX_NODES:
         raise ValueError(f"at most {MAX_NODES} nodes")
+    if cuda:
+        return knn_indices, knn_dists
     if knn_indices.size and (knn_indices.min() < -1 or knn_indices.max() >= n):
         raise ValueError("knn_indices must lie in [-1, n)")
     _finite(knn_dists, "knn_dists")
@@ -223,7 +228,7 @@ def umap(
         if knn_indices is None or knn_dists is None:
             raise ValueError("give graph, or knn_indices and knn_dists")
         if device == "cuda":
-            knn_indices, knn_dists = _knn_table(knn_indices, knn_dists)
+            knn_indices, knn_dists = _knn_table(knn_indices, knn_dists, device)
             if knn_indices.shape[0] != n:
                 raise ValueError(f"the kNN table has {knn_indices.shape[0]} rows, data has {n}")
             if n == 0:

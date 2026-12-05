@@ -9,6 +9,10 @@ from libcpp.vector cimport vector
 
 import numpy as np
 
+ctypedef fused index_t:  # kNN indices: int32 or int64 on the CUDA device, int64 on the CPU
+    int32_t
+    int64_t
+
 cdef extern from "eca_umap.hpp" namespace "eu" nogil:
     cdef cppclass Csr:
         int64_t n
@@ -53,7 +57,8 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
 
     Csr fuzzy_graph(int64_t n, int k, const int64_t* knn_idx, const float* knn_dist, cbool fix_self,
                     int threads) except +
-    Csr gpu_fuzzy_graph(int64_t n, int k, const int64_t* knn_idx, const float* knn_dist, cbool fix_self) except +
+    Csr gpu_fuzzy_graph(int64_t n, int k, const void* knn_idx, cbool idx32, const float* knn_dist,
+                        cbool fix_self) except +
     void umap(int64_t n, const int64_t* ptr, const int32_t* idx, const float* w, const float* anchor,
               const int64_t* sample, int64_t m, const UmapParams& p, float* out) except +
     void optimize_layout(const Csr& g, float* xy, const LayoutParams& p) except +
@@ -68,7 +73,7 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
     vector[double] alpha_schedule(int n_epochs, double alpha0, cbool good_init) except +
     const char* epoch_kernel_name() except +
     cbool gpu_available(string* info) except +
-    void gpu_umap_knn(int64_t n, int k, const int64_t* knn_idx, const float* knn_dist, cbool fix_self,
+    void gpu_umap_knn(int64_t n, int k, const void* knn_idx, cbool idx32, const float* knn_dist, cbool fix_self,
                       const float* anchor, const int64_t* sample, int64_t m, const UmapParams& p,
                       float* out) except +
 
@@ -108,18 +113,21 @@ def gpu_info():
     return bool(ok), info.decode()
 
 
-def fuzzy_graph_csr(const int64_t[:, ::1] knn_idx, const float[:, ::1] knn_dist, bint fix_self, int threads,
+def fuzzy_graph_csr(const index_t[:, ::1] knn_idx, const float[:, ::1] knn_dist, bint fix_self, int threads,
                     int device=0):
     cdef int64_t n = knn_idx.shape[0]
     cdef int k = knn_idx.shape[1]
     if knn_dist.shape[0] != n or knn_dist.shape[1] != k:
         raise ValueError("knn_idx and knn_dist differ in shape")
+    if index_t is int32_t:
+        if device != 1:
+            raise TypeError("int32 knn_idx only on the CUDA device")
     cdef Csr g
     with nogil:
         if device == 1:
-            g = gpu_fuzzy_graph(n, k, &knn_idx[0, 0], &knn_dist[0, 0], fix_self)
+            g = gpu_fuzzy_graph(n, k, <const void*>&knn_idx[0, 0], index_t is int32_t, &knn_dist[0, 0], fix_self)
         else:
-            g = fuzzy_graph(n, k, &knn_idx[0, 0], &knn_dist[0, 0], fix_self, threads)
+            g = fuzzy_graph(n, k, <const int64_t*>&knn_idx[0, 0], &knn_dist[0, 0], fix_self, threads)
     return csr_arrays(g)
 
 
@@ -151,7 +159,7 @@ def layout(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, c
     return out
 
 
-def layout_knn(const int64_t[:, ::1] knn_idx, const float[:, ::1] knn_dist, bint fix_self,
+def layout_knn(const index_t[:, ::1] knn_idx, const float[:, ::1] knn_dist, bint fix_self,
                const float[:, ::1] anchor, sample, double a, double b, int n_epochs, double gamma, double alpha0,
                int nsr, int64_t nsel, uint64_t seed, double init_scale):
     """umap() on the CUDA device from a kNN table: the graph, its pruning and the layout stay on the device."""
@@ -175,7 +183,8 @@ def layout_knn(const int64_t[:, ::1] knn_idx, const float[:, ::1] knn_dist, bint
         sp = &s[0]
         m = s.shape[0]
     with nogil:
-        gpu_umap_knn(n, k, &knn_idx[0, 0], &knn_dist[0, 0], fix_self, &anchor[0, 0], sp, m, p, &o[0, 0])
+        gpu_umap_knn(n, k, <const void*>&knn_idx[0, 0], index_t is int32_t, &knn_dist[0, 0], fix_self, &anchor[0, 0],
+                     sp, m, p, &o[0, 0])
     return out
 
 

@@ -187,31 +187,51 @@ LayoutParams layout_params(const UmapParams& p, int E) {
 // out of contact with the rest, so a loosely tied group ends about where the start puts it: at umap-learn's size
 // far out and in pieces (lymph node myeloid cells); at 0.15, next to the rest as in the 0.5 layout, whose
 // [0, 10] box is about that size (docs/experiments.md, "More compact").
-void scale_start(float* xy, i64 n, const UmapParams& p) {
+// The pieces are shared with the CUDA path (src/cuda/umap.cu), which takes the order statistics from a sort on the
+// device: the same values, so the same factor.
+void centre_start(float* xy, i64 n) {
     double mean[2] = {0, 0};
     for (i64 i = 0; i < n; ++i) { mean[0] += xy[2 * i]; mean[1] += xy[2 * i + 1]; }
     const float m0 = (float)(mean[0] / (double)n), m1 = (float)(mean[1] / (double)n);
     for (i64 i = 0; i < n; ++i) { xy[2 * i] -= m0; xy[2 * i + 1] -= m1; }
+}
+
+i64 quantile_rank(double qq, i64 n) { return (i64)std::floor(qq * (double)(n - 1)); }
+
+// numpy's linear quantile qq of n values from its order statistics a (at quantile_rank) and b (the next; a if none)
+double quantile_of(double qq, i64 n, double a, double b) {
+    const double pos = qq * (double)(n - 1);
+    const double t = pos - std::floor(pos), dd = b - a;
+    return t >= 0.5 ? b - dd * (1.0 - t) : a + dd * t;
+}
+
+// sp: each axis' 5 % to 95 % span; xy is multiplied in place
+void apply_start_scale(float* xy, i64 n, const double sp_in[2], const UmapParams& p) {
+    double sp[2] = {sp_in[0], sp_in[1]};
+    for (int d = 0; d < 2; ++d)
+        if (sp[d] == 0.0) sp[d] = 1.0;
+    const double target = p.init_scale * std::log10((double)n) * 3.0 * std::log2(p.gamma + 1.0);
+    const float k = (float)(target / std::exp(0.5 * (std::log(sp[0]) + std::log(sp[1]))));
+    for (i64 i = 0; i < 2 * n; ++i) xy[i] *= k;
+}
+
+void scale_start(float* xy, i64 n, const UmapParams& p) {
+    centre_start(xy, n);
     double sp[2];
     std::vector<double> v(n);
     for (int d = 0; d < 2; ++d) {
         for (i64 i = 0; i < n; ++i) v[i] = xy[2 * i + d];
         auto q = [&](double qq) {
-            const double pos = qq * (double)(n - 1);
-            const size_t lo = (size_t)std::floor(pos);
+            const size_t lo = (size_t)quantile_rank(qq, n);
             std::nth_element(v.begin(), v.begin() + lo, v.end());
             const double a = v[lo];
             const double b = lo + 1 < (size_t)n ? *std::min_element(v.begin() + lo + 1, v.end()) : a;
-            const double t = pos - (double)lo, dd = b - a;
-            return t >= 0.5 ? b - dd * (1.0 - t) : a + dd * t;
+            return quantile_of(qq, n, a, b);
         };
         const double hi = q(0.95), lo = q(0.05);
         sp[d] = hi - lo;
-        if (sp[d] == 0.0) sp[d] = 1.0;
     }
-    const double target = p.init_scale * std::log10((double)n) * 3.0 * std::log2(p.gamma + 1.0);
-    const float k = (float)(target / std::exp(0.5 * (std::log(sp[0]) + std::log(sp[1]))));
-    for (i64 i = 0; i < 2 * n; ++i) xy[i] *= k;
+    apply_start_scale(xy, n, sp, p);
 }
 
 void write_out(const float* xy, const char* isolated, i64 n, float* out) {

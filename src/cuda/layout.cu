@@ -287,24 +287,60 @@ __global__ void heavy_list_kernel(i64 n, const int* flag, const int* pos, i32* h
 }
 
 // ---------------------------------------------------------------- hard negatives: the projection order
-__global__ void key_kernel(i64 n, const float2* xy, const Step* steps, int ep, float* key, i32* iota) {
-    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const Step S = steps[ep];
-    key[i] = xy[i].x * S.pc + xy[i].y * S.ps;
-    iota[i] = (i32)i;
+// The keys' minimum and maximum come out of key_kernel: a float as an unsigned int that sorts like it, mm[0] =
+// ~min and mm[1] = max (both maxima, so both start at 0), one atomicMax a block. min and max do not depend on the
+// order the blocks arrive in: the same bits as the two cub reductions they replace, with four launches fewer an epoch.
+__device__ __forceinline__ u32 ord_of(float f) {
+    const u32 u = __float_as_uint(f);
+    return u & 0x80000000u ? ~u : u | 0x80000000u;
 }
-__global__ void bucket_kernel(i64 n, i64 B, const float* key, const float* kmin, const float* kmax, u32* bucket) {
+__device__ __forceinline__ float of_ord(u32 u) { return __uint_as_float(u & 0x80000000u ? u & 0x7fffffffu : ~u); }
+__global__ void iota_kernel(i64 n, i32* iota) {
+    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) iota[i] = (i32)i;
+}
+__global__ void __launch_bounds__(TPB) key_kernel(i64 n, const float2* xy, const Step* steps, int ep, float* key,
+                                                  u32* mm) {
+    __shared__ u32 slo[TPB / 32], shi[TPB / 32];
+    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    u32 lo = 0, hi = 0;
+    if (i < n) {
+        const Step S = steps[ep];
+        const float k = xy[i].x * S.pc + xy[i].y * S.ps;
+        key[i] = k;
+        hi = ord_of(k);
+        lo = ~hi;
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        lo = max(lo, __shfl_xor_sync(0xffffffffu, lo, o));
+        hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o));
+    }
+    if ((threadIdx.x & 31) == 0) {
+        slo[threadIdx.x >> 5] = lo;
+        shi[threadIdx.x >> 5] = hi;
+    }
+    __syncthreads();
+    if (threadIdx.x) return;
+    for (int w = 1; w < TPB / 32; ++w) {
+        lo = max(lo, slo[w]);
+        hi = max(hi, shi[w]);
+    }
+    atomicMax(mm, lo);
+    atomicMax(mm + 1, hi);
+}
+__global__ void bucket_kernel(i64 n, i64 B, const float* key, const u32* mm, u32* bucket) {
     const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float lo = *kmin, hi = *kmax;
+    const float lo = of_ord(~mm[0]), hi = of_ord(mm[1]);
     const float scale = hi > lo ? (float)B / (hi - lo) : 0.0f;
     i64 b = (i64)((key[i] - lo) * scale);
     b = b < 0 ? 0 : (b >= B ? B - 1 : b);
     bucket[i] = (u32)b;
 }
-__global__ void scatter_kernel(i64 n, const i32* order, const float2* xy, i32* rank, float2* sorted) {
+__global__ void scatter_kernel(i64 n, const i32* order, const float2* xy, i32* rank, float2* sorted, u32* mm) {
     const i64 r = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (r == 0) mm[0] = mm[1] = 0;  // bucket_kernel has read them: the next epoch's key_kernel starts from 0
     if (r >= n) return;
     const i32 i = order[r];
     rank[i] = (i32)r;
@@ -487,20 +523,22 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     const i64 B = std::min<i64>(16384, std::max<i64>(16, n / 8));
     int bits = 1;
     while (((i64)1 << bits) < B) ++bits;
-    Dev<float> d_key(window ? n : 0), d_kmin(window ? 1 : 0), d_kmax(window ? 1 : 0);
+    Dev<float> d_key(window ? n : 0);
+    Dev<u32> d_mm(window ? 2 : 0);
     Dev<u32> d_bucket(window ? n : 0), d_bucket2(window ? n : 0);
     Dev<i32> d_iota(window ? n : 0), d_porder(window ? n : 0), d_rank(window ? n : 0);
     Dev<float2> d_sorted(window ? n : 0);
     Dev<double> d_lr(window ? 128 : 0);
     Dev<int> d_ok(window ? 128 : 0);
-    size_t tmp_sort = 0, tmp_min = 0, tmp_max = 0;
+    size_t tmp_sort = 0;
     if (window) {
+        // SortPairs without a DoubleBuffer leaves its input alone: the indices are written once
         CK(cub::DeviceRadixSort::SortPairs(nullptr, tmp_sort, d_bucket.p, d_bucket2.p, d_iota.p, d_porder.p, (int)n,
                                            0, bits));
-        CK(cub::DeviceReduce::Min(nullptr, tmp_min, d_key.p, d_kmin.p, (int)n));
-        CK(cub::DeviceReduce::Max(nullptr, tmp_max, d_key.p, d_kmax.p, (int)n));
+        iota_kernel<<<blocks(n), TPB>>>(n, d_iota.p);
+        CK(cudaMemset(d_mm.p, 0, 2 * sizeof(u32)));
     }
-    Dev<char> d_tmp(std::max({tmp_sort, tmp_min, tmp_max, (size_t)1}));
+    Dev<char> d_tmp(std::max(tmp_sort, (size_t)1));
     if (vb) report("cuda upload", t0);
     Clock t1 = clock_now();
 
@@ -551,16 +589,12 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     float2 *cur = d_xy.p, *nxt = d_out.p;
     for (int ep = 1; ep < E; ++ep) {
         if (window) {
-            key_kernel<<<blocks(n), TPB>>>(n, cur, d_steps.p, ep, d_key.p, d_iota.p);
-            size_t t = tmp_min;
-            CK(cub::DeviceReduce::Min(d_tmp.p, t, d_key.p, d_kmin.p, (int)n));
-            t = tmp_max;
-            CK(cub::DeviceReduce::Max(d_tmp.p, t, d_key.p, d_kmax.p, (int)n));
-            bucket_kernel<<<blocks(n), TPB>>>(n, B, d_key.p, d_kmin.p, d_kmax.p, d_bucket.p);
-            t = tmp_sort;
+            key_kernel<<<blocks(n), TPB>>>(n, cur, d_steps.p, ep, d_key.p, d_mm.p);
+            bucket_kernel<<<blocks(n), TPB>>>(n, B, d_key.p, d_mm.p, d_bucket.p);
+            size_t t = tmp_sort;
             CK(cub::DeviceRadixSort::SortPairs(d_tmp.p, t, d_bucket.p, d_bucket2.p, d_iota.p, d_porder.p, (int)n, 0,
                                                bits));
-            scatter_kernel<<<blocks(n), TPB>>>(n, d_porder.p, cur, d_rank.p, d_sorted.p);
+            scatter_kernel<<<blocks(n), TPB>>>(n, d_porder.p, cur, d_rank.p, d_sorted.p, d_mm.p);
             if (p.adapt && ep >= 10 && ep <= E / 2 && ep % 10 == 0) {
                 fr_sample_kernel<<<128, 1>>>(n, Reff, cur, d_porder.p, d_steps.p, ep, p.a, p.b, p.gamma, d_lr.p, d_ok.p);
                 fr_update_kernel<<<1, 128>>>(d_lr.p, d_ok.p, d_state.p);

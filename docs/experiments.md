@@ -1414,6 +1414,89 @@ which is not merged or released; run directory `$RUNS/eca-umap-20261203/gpu`.
   The smaller the set, the more of its time was these stalls: at 200 epochs lung_zoom 0.034 -> 0.028 s (2080 Ti),
   0.024 -> 0.019 s (L40S); lymph 0.076 -> 0.059 s (L40S). Jobs 54790884 / 54790891 (v13), 54791117 / 54791118 /
   54791138 (v14).
+- **Where kidney's time went after v14** (2080 Ti, nsys, job 54793254). The GPU is busy 98 % of the run:
+  - the epoch kernel 79.5 %;
+  - the hard negatives' per-epoch steps (projection keys, their minimum and maximum, buckets, radix sort, scatter)
+    about 13 % with their launch gaps: 154 ms of kernels and 45 ms of gaps;
+  - graph and coarsening about 7 %: the float64 bisection of the memberships 39 ms, the coarse levels' run sums
+    13.6 + 11.8 ms, pruning 8.1 ms, the graph's keys 7.2 ms, the transition weights 8.8 ms.
+
+  Outside the device, `umap()` spent about 52 ms of kidney's 0.55 s on the L40S in Python: 29 ms widening the
+  int32 kNN table to int64 (allocation and page faults), and 10 ms in four scans of the table for its checks
+  (measured on the session node).
+- **v15: the keys' minimum and maximum from the key kernel.** Each block reduces its keys and makes one
+  `atomicMax` on each of two words. The float is stored as an unsigned int that sorts like it, and the minimum is
+  kept as the maximum of its complement. Two CUB reductions (four launches an epoch) are gone. The sort's index
+  input is written once: `SortPairs` without a `DoubleBuffer` leaves its input alone. Bit-identical to v14 on all
+  four sets and all three GPUs. Kidney 1200: 0.552 -> 0.523 s (L40S), 1.239 -> 1.214 s (V100),
+  1.546 -> 1.538 s (2080 Ti). The other sets use no hard negatives and are unchanged.
+- **v16: the kNN table as given, checked on the device; the bisection in float32 first.**
+  - `device="cuda"` uploads int32 indices as they are and no longer scans the table on the host. The membership
+    kernel checks the indices (in [-1, n)) and the distances (finite, >= 0), and the host raises the same
+    `ValueError` with the same words as the CPU path.
+  - Each bisection step first sums in float32. Its distance from the float64 sum is bounded by E: per term, the
+    rounding of mid and of the quotient (x e^-x <= 1/e) plus expf's 2 ulp, 2.9e-7; per addition 2^-24 of the sum.
+    E is four times that bound. A step whose float32 sum is further than 1e-5 + E from the target takes the
+    float64 branch's decision without computing it. The steps within the band are summed in float64. So sigma
+    stays the same, bit for bit; unlike the rejected float32 graph below, nothing changes.
+  - Checks:
+    - the graph differs from the CPU's in the same 6,308 weights as v6, with the same largest difference;
+    - the coarsening is the same at levels 1 and 2;
+    - layouts are bit-identical to v14 on all three GPUs;
+    - the suite (37 tests with the new CUDA ones) passes on all three.
+
+  | 1200 epochs, seconds | lung_zoom | pbmc_cross | lymph | kidney |
+  |---|---|---|---|---|
+  | 2080 Ti v14 | 0.045 | 0.171 | 0.267 | 1.546 |
+  | 2080 Ti v16 | 0.045 | 0.167 | 0.261 | 1.487 |
+  | V100 v14 | 0.052 | 0.174 | 0.262 | 1.239 |
+  | V100 v16 | 0.047 | 0.165 | 0.245 | 1.165 |
+  | L40S v14 | 0.032 | 0.084 | 0.120 | 0.552 |
+  | L40S v16 | 0.028 | 0.082 | 0.117 | 0.515 |
+
+  Jobs 54794775 / 54794777 / 54794780 (v15), 54795512 / 54795513 / 54795515 (v16).
+- **Rejected: 4 rounds per step** (U = 4, with 16 or 8 lanes; v15 sweep). Up to 4U gathers in flight per lane did
+  not pay: on the L40S kidney 0.523 (16/2) against 0.540 (16/4), 0.522 (8/2) and 0.531 s (8/4), and lymph
+  0.120 against 0.122 / 0.129 / 0.129 s. On the V100 16/4 is 11 % slower on kidney. On the 2080 Ti 16/4 is 2 %
+  faster on kidney, and 8/4 is faster on lung (0.048 against 0.058 s, a run with an outlier at 16/2). Nothing is
+  better everywhere, so the default stays 16 lanes and 2 rounds.
+- **Not done: one launch for all epochs of a small set.** On the L40S, nsys of lung_zoom (job 54795602): the main
+  layout's epoch kernel takes 13.2 µs and the gap to the next one is 0.8 µs. A persistent kernel with a grid-wide
+  barrier would save at most that gap. A small set's epoch is bound by the length of a node's chain of loads
+  (row, ratios, positions), not by launches.
+- **v17: the coarsening's long sums and three fills.**
+  - **Long runs.** At kidney's levels 2 and 3 one part pair sums 265,611 and 229,349 entries. These are measured
+    on the CPU's coarsening; the four longest at level 2 are 79,768 / 81,437 / 135,699 / 265,611 entries, at level
+    1 at most 414. Each run is a chain of dependent float64 additions in one thread, kept in the CPU's order for its
+    bits. The values now come 16 at a time, the next 16 loaded while these are added. On the L40S the two calls
+    take 5.9 and 5.1 ms, about 22 ns an addition, which is the float64 addition's latency there. Shorter needs
+    another order, and so other bits than the CPU's: not done.
+  - **The pruning's fill, the graph's keys and the transition weights.** One warp per row, instead of a thread per
+    row (stores 32 rows apart) or a thread per entry finding its row by binary search. The kept entries of a pruned
+    row are placed by a ballot.
+  - Layouts bit-identical to v14 on the L40S and the H100; the graph and coarsening checks are unchanged. Kidney
+    1200 on the L40S: 0.515 -> 0.503 s.
+- **Where kidney's time goes on the L40S after v17** (nsys, job 54803568; 0.519 s under nsys):
+  - before the main layout, 90 ms: kernels 56 ms (run sums 12.4, sorts 11.3, the levels' epochs 8.7, voting 3.4,
+    memberships 3.0, expansion 2.9) and 34 ms with the device idle;
+  - of those 34 ms, 16.6 ms between the last level's expansion and the main layout: the host's rotation of the
+    start and then `scale_start`, whose four `nth_element` passes over 438,842 doubles took 12 ms (timed on a dev
+    A30 node);
+  - the main layout, 389 ms: 1,199 epochs of 325 µs, the epoch kernel 248 µs of each. The hard negatives' steps
+    take the other 77 µs: the radix sort's two passes 33 µs, its histogram and scan 7 µs, the scatter 21 µs, keys
+    and buckets 10 µs, gaps about 6 µs.
+- **v18: the start scale's order statistics from a sort on the device.** `scale_start` is split into its pieces in
+  api.cpp: centring, quantile rank, linear quantile, factor. The CUDA path centres on the host, with the means summed
+  in the host's order, then sorts each axis with CUB and reads the two order statistics each quantile needs. They
+  are the values `nth_element` picks, so the factor is the same. Kidney: 12 ms -> 1 ms. Bit-identical to v14 on all
+  four sets (dev A30 slice), and the suite passes there.
+- **Rejected: 16-bit bucket keys for the hard negatives' sort** (2 + 4 bytes an element a pass instead of 4 + 4).
+  On a dev A30 slice kidney's layout took 4.205 s against 4.188 s, both twice, with the same bits; CUB's 16-bit
+  path is no faster there. Not measured on a full GPU.
+- **H100 (first run, job 54803396).** The same bits as the other GPUs. No faster than the L40S on our layout:
+  kidney 0.496 against 0.503 s, lung 0.031 against 0.028 s. Its clock is 1.98 GHz against 2.52, and the epoch
+  kernel waits on latency, not bandwidth. Occupancy there is 40 of 64 warps (45 registers, five blocks of 256), so
+  the register cap may be worth trying again on this GPU alone.
 - **Rejected: graph terms in float32** (`ECA_UMAP_CUDA_GRAPH_F32=1`, removed after v10). The membership terms as
   `(double)expf(-d / sigma)` instead of float64 `exp`: 2,786 of 378k weights differ on lung_zoom (1,543 rows),
   11,215 rows on lymph, 40,390 on kidney, at most 6e-5 relative. On the 2080 Ti (float64 at 1/32 of float32) the
@@ -1439,6 +1522,24 @@ which is not merged or released; run directory `$RUNS/eca-umap-20261203/gpu`.
 - **cuML 25.12's steps** (2080 Ti, kidney): `fuzzy_simplicial_set` 0.30 s. Spectral initialization plus 200
   epochs: 3.25 s. Random initialization plus 200 epochs: 0.34 s. Its spectral initialization (Lanczos) is most of
   its time on large data.
+
+### Against cuML on the H100 and the L40S (v17, same node each, seconds from the kNN table)
+
+| data | cells | eca-umap 200 | cuML 25.12 200 | eca-umap 1200 | cuML 25.12 1200 | cuML 26.10 1200 |
+|---|---|---|---|---|---|---|
+| H100 lung_zoom | 17,756 | 0.017 | 0.074 | 0.031 | 0.079 | 0.349 |
+| H100 pbmc_cross | 67,573 | 0.040 | 0.156 | 0.087 | 0.268 | 0.717 |
+| H100 lymph | 122,695 | 0.054 | 0.283 | 0.120 | 0.445 | 0.984 |
+| H100 pansci_kidney | 438,842 | 0.164 | 2.011 | 0.496 | 2.473 | 3.247 |
+| L40S kidney_x4 | 1,755,368 | 0.671 | 9.92 | 1.667 | 11.90 | 17.71 |
+
+- kidney_x4 is synthetic, made for timing at this size (`big/upsample.py`). Each of kidney's cells gets three
+  copies, jittered by normal noise of 0.25 times its nearest-neighbour distance spread over the 30 dimensions. Then
+  brisc's kNN with k = 15 (63 s on 4 CPUs). It has no reference graph, so there are no quality metrics.
+- At 1200 epochs eca-umap is 2.6 to 5.0 times faster than cuML 25.12 on the H100, and 7.1 times on the L40S at
+  1.76M cells. At 200 epochs it is 3.9 to 12.2 times faster on the H100, and 14.8 times on the L40S at 1.76M.
+  cuML's spectral initialization is most of its time on large data: on kidney_x4, 8.5 of its 9.9 s at 200.
+- Jobs 54803396 (H100: eca-umap, cuML 25.12 and 26.10), 54803741 (L40S, kidney_x4).
 
 ### The coarsening on the GPU
 

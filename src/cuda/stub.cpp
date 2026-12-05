@@ -14,7 +14,7 @@ void gpu_optimize_layout(const Csr&, float*, const LayoutParams&) {
     throw std::runtime_error("eca-umap was built without CUDA");
 }
 
-Csr gpu_fuzzy_graph(i64, int, const i64*, const float*, bool) {
+Csr gpu_fuzzy_graph(i64, int, const void*, bool, const float*, bool) {
     throw std::runtime_error("eca-umap was built without CUDA");
 }
 
@@ -27,7 +27,7 @@ void gpu_umap_pruned(const Csr&, const std::vector<char>&, const float*, const i
     throw std::runtime_error("eca-umap was built without CUDA");
 }
 
-void gpu_umap_knn(i64, int, const i64*, const float*, bool, const float*, const i64*, i64, const UmapParams&,
+void gpu_umap_knn(i64, int, const void*, bool, const float*, bool, const float*, const i64*, i64, const UmapParams&,
                   float*) {
     throw std::runtime_error("eca-umap was built without CUDA");
 }

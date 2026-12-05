@@ -211,12 +211,33 @@ __global__ void pair_kernel(i64 m, i64 n, const i64* ptr, const i32* idx, const 
 }
 
 // one run of equal keys summed in order from 0, as the CPU's acc[Q] += w: below the top level the weights are
-// float64 sums themselves and their sum depends on the order
+// float64 sums themselves and their sum depends on the order. Kidney's levels 2 and 3 have runs of 265,611 and
+// 229,349 entries, each a chain of dependent additions in one thread (13.6 and 11.8 ms on a 2080 Ti, a load's wait
+// in every link): the values come 16 at a time, the next 16 loaded while these are added. Same order, same bits.
 __global__ void run_sum_kernel(i64 runs, const int* off, const int* len, const double* val, double* out) {
     const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= runs) return;
+    constexpr int C = 16;
     double s = 0.0;
-    for (int k = off[t], e = off[t] + len[t]; k < e; ++k) s = __dadd_rn(s, val[k]);
+    int k = off[t];
+    const int e = k + len[t];
+    if (e - k >= 2 * C) {
+        double v[C];
+#pragma unroll
+        for (int u = 0; u < C; ++u) v[u] = __ldg(val + k + u);
+        for (k += C; k + C <= e; k += C) {
+            double w[C];
+#pragma unroll
+            for (int u = 0; u < C; ++u) w[u] = __ldg(val + k + u);
+#pragma unroll
+            for (int u = 0; u < C; ++u) s = __dadd_rn(s, v[u]);
+#pragma unroll
+            for (int u = 0; u < C; ++u) v[u] = w[u];
+        }
+#pragma unroll
+        for (int u = 0; u < C; ++u) s = __dadd_rn(s, v[u]);
+    }
+    for (; k < e; ++k) s = __dadd_rn(s, val[k]);
     out[t] = s;
 }
 
@@ -249,23 +270,29 @@ __device__ __forceinline__ i64 find_in_row(const i64* ptr, const i32* idx, i64 r
     return lo < ptr[r + 1] && idx[lo] == c ? lo : -1;
 }
 
-__global__ void trans_fill_kernel(i64 m, i64 n, const i64* ptr, const i32* idx, const double* w, const double* inv,
+// a warp per row P (an entry's row was a binary search over all rows, and the diagonal's another per entry: 8.8 ms
+// for kidney's level 1 on a 2080 Ti)
+__global__ void trans_fill_kernel(i64 n, const i64* ptr, const i32* idx, const double* w, const double* inv,
                                   const i64* tptr, i32* tidx, float* tw) {
-    const i64 e = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= m) return;
-    const i64 P = row_of(ptr, n, e);
-    const i32 Q = idx[e];
-    if (Q == (i32)P) return;
+    const i64 P = ((i64)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (P >= n) return;  // the whole warp
+    const i64 b = ptr[P], e1 = ptr[P + 1];
     // its place in row P of T: the diagonal, if there, is left out (rows are sorted)
-    const i64 o = tptr[P] + (e - ptr[P]) - (Q > (i32)P && find_in_row(ptr, idx, P, (i32)P) >= 0 ? 1 : 0);
-    const i64 f = find_in_row(ptr, idx, Q, (i32)P);
-    const double sqp = f >= 0 ? w[f] : 0.0;
-    const double d1 = __dmul_rn(inv[P], w[e]);
-    const double d2 = __dmul_rn(inv[Q], sqp);
-    double v = __dsub_rn(__dadd_rn(d1, d2), __dmul_rn(d1, d2));
-    v = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
-    tidx[o] = Q;
-    tw[o] = (float)v;
+    const bool diag = find_in_row(ptr, idx, P, (i32)P) >= 0;
+    const double iP = inv[P];
+    for (i64 e = b + (threadIdx.x & 31); e < e1; e += 32) {
+        const i32 Q = idx[e];
+        if (Q == (i32)P) continue;
+        const i64 o = tptr[P] + (e - b) - (Q > (i32)P && diag ? 1 : 0);
+        const i64 f = find_in_row(ptr, idx, Q, (i32)P);
+        const double sqp = f >= 0 ? w[f] : 0.0;
+        const double d1 = __dmul_rn(iP, w[e]);
+        const double d2 = __dmul_rn(inv[Q], sqp);
+        double v = __dsub_rn(__dadd_rn(d1, d2), __dmul_rn(d1, d2));
+        v = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+        tidx[o] = Q;
+        tw[o] = (float)v;
+    }
 }
 
 int nbits(i64 n) {
@@ -432,8 +459,8 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed
         CK(cudaMemcpy(&C.T.nnz, C.T.ptr.p + parts, sizeof(i64), cudaMemcpyDeviceToHost));
         C.T.idx = Dev<i32>(C.T.nnz);
         C.T.w = Dev<float>(C.T.nnz);
-        trans_fill_kernel<<<blocks(C.S.nnz), TPB>>>(C.S.nnz, parts, C.S.ptr.p, C.S.idx.p, C.S.w.p, inv.p, C.T.ptr.p,
-                                                    C.T.idx.p, C.T.w.p);
+        trans_fill_kernel<<<blocks(32 * parts), TPB>>>(parts, C.S.ptr.p, C.S.idx.p, C.S.w.p, inv.p, C.T.ptr.p,
+                                                       C.T.idx.p, C.T.w.p);
     }
     CK(cudaGetLastError());
     C.labels = std::move(lab);

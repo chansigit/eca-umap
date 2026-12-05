@@ -16,15 +16,32 @@ namespace eu {
 namespace {
 
 // Directed memberships of row i, sorted by column, in a_idx/a_w[i * K ...]; a row naming a neighbour twice puts
-// the smallest such row in *err (graph.cpp's rule).
-__global__ void membership_kernel(i64 n, int k, bool fix_self, const i64* __restrict__ ki,
+// the smallest such row in *err (graph.cpp's rule). The checks the host makes before the CPU's graph (_knn_table)
+// are made here, so the table is not scanned on the host: *bad gets bit 1 for an index outside [-1, n), 2 for a
+// distance that is not finite, 4 for a negative one. ki: int32 or int64, as given.
+template <class T>
+__global__ void membership_kernel(i64 n, int k, bool fix_self, const T* __restrict__ ki,
                                   const float* __restrict__ kd, double target, i32* a_idx, float* a_w, int* a_len,
-                                  int* err) {
+                                  int* err, int* bad) {
     const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int K = k + (fix_self ? 1 : 0);
-    auto col = [&](int j) -> i64 { return fix_self ? (j == 0 ? i : ki[i * k + j - 1]) : ki[i * k + j]; };
+    auto col = [&](int j) -> i64 { return fix_self ? (j == 0 ? i : (i64)ki[i * k + j - 1]) : (i64)ki[i * k + j]; };
     auto dist = [&](int j) -> float { return fix_self ? (j == 0 ? 0.0f : kd[i * k + j - 1]) : kd[i * k + j]; };
+    {
+        int b = 0;
+        for (int j = 0; j < K; ++j) {
+            const i64 c = col(j);
+            const float d = dist(j);
+            if (c < -1 || c >= n) b |= 1;
+            if (!isfinite(d)) b |= 2;
+            else if (d < 0.0f) b |= 4;
+        }
+        if (b) {
+            atomicOr(bad, b);
+            return;
+        }
+    }
     for (int j = 1; j < K; ++j) {
         const i64 c = col(j);
         if (c < 0 || c == i) continue;
@@ -37,17 +54,40 @@ __global__ void membership_kernel(i64 n, int k, bool fix_self, const i64* __rest
         const float d = dist(j);
         if (d > 0.0f) { rho = d; break; }
     }
+    // Each step's sum in float32 first. Its distance from the float64 sum is below E: per term, the rounding of
+    // mid and of the quotient (2^-23 of x, and x e^-x <= 1/e) and expf's 2 ulp, 2.9e-7; per addition 2^-24 of the
+    // sum; E has four times that. A float32 sum further than 1e-5 + E from the target takes the float64 sum's branch,
+    // so only the steps near the end, within that band, sum in float64: the same sigma, bit for bit, with float64
+    // 1/32 (Turing) to 1/64 (Ada) the speed of float32 on consumer GPUs.
     double lo = 0.0, hi = FLT_MAX, mid = 1.0;
     for (int it = 0; it < 64; ++it) {
-        double psum = 0.0;
+        const float mf = (float)mid;  // mid stays within [2^-64, 2^64]: normal in float32
+        float s = 0.0f;
+        int cnt = 0;
         for (int j = 1; j < K; ++j) {
             if (col(j) < 0) continue;
             const float d = __fsub_rn(dist(j), rho);
-            if (d > 0) psum = __dadd_rn(psum, exp(-__ddiv_rn((double)d, mid)));
-            else psum = __dadd_rn(psum, 1.0);
+            s = __fadd_rn(s, d > 0 ? expf(-__fdiv_rn(d, mf)) : 1.0f);
+            ++cnt;
         }
-        if (fabs(psum - target) < 1e-5) break;
-        if (psum > target) {
+        const double gap = (double)s - target, E = (double)cnt * (1.2e-6 + 2.4e-7 * (double)s);
+        bool above;
+        if (gap > 1e-5 + E) {
+            above = true;
+        } else if (gap < -1e-5 - E) {
+            above = false;
+        } else {
+            double psum = 0.0;
+            for (int j = 1; j < K; ++j) {
+                if (col(j) < 0) continue;
+                const float d = __fsub_rn(dist(j), rho);
+                if (d > 0) psum = __dadd_rn(psum, exp(-__ddiv_rn((double)d, mid)));
+                else psum = __dadd_rn(psum, 1.0);
+            }
+            if (fabs(psum - target) < 1e-5) break;
+            above = psum > target;
+        }
+        if (above) {
             hi = mid;
             mid = (lo + hi) / 2.0;
         } else {
@@ -87,17 +127,19 @@ __global__ void membership_kernel(i64 n, int k, bool fix_self, const i64* __rest
     a_len[i] = len;
 }
 
-// The entries of A as keys (row << 32 | col) and of A^T (col << 32 | row), A's at off[i], A^T's at m + off[i]
+// The entries of A as keys (row << 32 | col) and of A^T (col << 32 | row), A's at off[i], A^T's at m + off[i]; a
+// warp per row, so a warp's stores are contiguous (a thread per row: 7.2 ms for kidney on a 2080 Ti)
 __global__ void keys_kernel(i64 n, int K, const i32* a_idx, const float* a_w, const int* a_len, const i64* off, i64 m,
                             u64* key, float* val) {
-    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    const i64 i = ((i64)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (i >= n) return;
-    i64 o = off[i];
-    for (int t = 0; t < a_len[i]; ++t, ++o) {
+    const i64 o = off[i];
+    const int len = a_len[i];
+    for (int t = threadIdx.x & 31; t < len; t += 32) {
         const u64 c = (u64)(u32)a_idx[i * K + t];
-        key[o] = ((u64)i << 32) | c;
-        key[m + o] = (c << 32) | (u64)i;
-        val[o] = val[m + o] = a_w[i * K + t];
+        key[o + t] = ((u64)i << 32) | c;
+        key[m + o + t] = (c << 32) | (u64)i;
+        val[o + t] = val[m + o + t] = a_w[i * K + t];
     }
 }
 
@@ -130,20 +172,26 @@ int bits_for(i64 n) {
 
 }  // namespace
 
-// The graph of a kNN table already on the device (ki: n x k int64, kd: n x k float32).
-DevCsr gpu_fuzzy_graph_dev(i64 n, int k, const i64* ki, const float* kd, bool fix_self) {
+// The graph of a kNN table already on the device (ki: n x k int32 or int64, kd: n x k float32).
+template <class T>
+DevCsr gpu_fuzzy_graph_dev(i64 n, int k, const T* ki, const float* kd, bool fix_self) {
     const int K = k + (fix_self ? 1 : 0);
     Dev<i32> a_idx((size_t)n * K);
     Dev<float> a_w((size_t)n * K);
-    Dev<int> a_len(n), err(1);
+    Dev<int> a_len(n), err(2);  // err[0]: the first row naming a neighbour twice, err[1]: membership_kernel's bad
     {
-        const int none = INT_MAX;
-        CK(cudaMemcpy(err.p, &none, sizeof(int), cudaMemcpyHostToDevice));
+        const int none[2] = {INT_MAX, 0};
+        CK(cudaMemcpy(err.p, none, sizeof(none), cudaMemcpyHostToDevice));
     }
     membership_kernel<<<blocks(n), TPB>>>(n, k, fix_self, ki, kd, std::log2((double)K), a_idx.p, a_w.p, a_len.p,
-                                          err.p);
-    int e = 0;
-    err.to_host(&e, 1);
+                                          err.p, err.p + 1);
+    int ev[2];
+    err.to_host(ev, 2);
+    // in _knn_table's order, with its words
+    if (ev[1] & 1) throw std::invalid_argument("knn_indices must lie in [-1, n)");
+    if (ev[1] & 2) throw std::invalid_argument("knn_dists must be finite");
+    if (ev[1] & 4) throw std::invalid_argument("knn_dists must be non-negative");
+    const int e = ev[0];
     if (e != INT_MAX)
         throw std::invalid_argument("eca-umap: knn_indices row " + std::to_string(e) + " names the same neighbour twice");
     // offsets of each row's entries
@@ -160,7 +208,7 @@ DevCsr gpu_fuzzy_graph_dev(i64 n, int k, const i64* ki, const float* kd, bool fi
     const i64 N = 2 * m;
     Dev<u64> key(N), key2(N);
     Dev<float> val(N), val2(N);
-    keys_kernel<<<blocks(n), TPB>>>(n, K, a_idx.p, a_w.p, a_len.p, off.p, m, key.p, val.p);
+    keys_kernel<<<blocks(32 * n), TPB>>>(n, K, a_idx.p, a_w.p, a_len.p, off.p, m, key.p, val.p);
     {
         size_t tb = 0;
         const int end_bit = 32 + bits_for(n);
@@ -197,11 +245,20 @@ DevCsr gpu_fuzzy_graph_dev(i64 n, int k, const i64* ki, const float* kd, bool fi
     return g;
 }
 
-Csr gpu_fuzzy_graph(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self) {
-    TrimPool trim;
-    Dev<i64> ki(knn_idx, (size_t)n * k);
+// The table goes up as given, int32 (idx32) or int64: the host neither widens nor scans it
+DevCsr gpu_fuzzy_graph_up(i64 n, int k, const void* knn_idx, bool idx32, const float* knn_dist, bool fix_self) {
     Dev<float> kd(knn_dist, (size_t)n * k);
-    DevCsr d = gpu_fuzzy_graph_dev(n, k, ki.p, kd.p, fix_self);
+    if (idx32) {
+        Dev<i32> ki((const i32*)knn_idx, (size_t)n * k);
+        return gpu_fuzzy_graph_dev(n, k, ki.p, kd.p, fix_self);
+    }
+    Dev<i64> ki((const i64*)knn_idx, (size_t)n * k);
+    return gpu_fuzzy_graph_dev(n, k, ki.p, kd.p, fix_self);
+}
+
+Csr gpu_fuzzy_graph(i64 n, int k, const void* knn_idx, bool idx32, const float* knn_dist, bool fix_self) {
+    TrimPool trim;
+    DevCsr d = gpu_fuzzy_graph_up(n, k, knn_idx, idx32, knn_dist, fix_self);
     Csr g;
     g.n = n;
     g.ptr.resize(n + 1);
