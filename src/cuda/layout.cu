@@ -295,10 +295,6 @@ __device__ __forceinline__ u32 ord_of(float f) {
     return u & 0x80000000u ? ~u : u | 0x80000000u;
 }
 __device__ __forceinline__ float of_ord(u32 u) { return __uint_as_float(u & 0x80000000u ? u & 0x7fffffffu : ~u); }
-__global__ void iota_kernel(i64 n, i32* iota) {
-    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) iota[i] = (i32)i;
-}
 __global__ void __launch_bounds__(TPB) key_kernel(i64 n, const float2* xy, const Step* steps, int ep, float* key,
                                                   u32* mm) {
     __shared__ u32 slo[TPB / 32], shi[TPB / 32];
@@ -329,22 +325,172 @@ __global__ void __launch_bounds__(TPB) key_kernel(i64 n, const float2* xy, const
     atomicMax(mm, lo);
     atomicMax(mm + 1, hi);
 }
-__global__ void bucket_kernel(i64 n, i64 B, const float* key, const u32* mm, u32* bucket) {
-    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float lo = of_ord(~mm[0]), hi = of_ord(mm[1]);
-    const float scale = hi > lo ? (float)B / (hi - lo) : 0.0f;
-    i64 b = (i64)((key[i] - lo) * scale);
-    b = b < 0 ? 0 : (b >= B ? B - 1 : b);
-    bucket[i] = (u32)b;
+__device__ __forceinline__ u32 bucket_of(float k, float lo, float scale, i64 B) {
+    i64 b = (i64)((k - lo) * scale);
+    return (u32)(b < 0 ? 0 : (b >= B ? B - 1 : b));
 }
-__global__ void scatter_kernel(i64 n, const i32* order, const float2* xy, i32* rank, float2* sorted, u32* mm) {
-    const i64 r = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (r == 0) mm[0] = mm[1] = 0;  // bucket_kernel has read them: the next epoch's key_kernel starts from 0
-    if (r >= n) return;
-    const i32 i = order[r];
-    rank[i] = (i32)r;
-    sorted[r] = xy[i];
+__device__ __forceinline__ float bucket_scale(float lo, float hi, i64 B) {
+    return hi > lo ? (float)B / (hi - lo) : 0.0f;
+}
+
+// The order: by bucket, ties by node index (a stable sort of the buckets), as two passes of 7 bits each (B <= 2^14),
+// low digit first. whist_kernel counts both digits over all nodes; each pass then ranks its tile's nodes by the
+// digit, in node order within the tile, and finds the earlier tiles' counts by a decoupled look-back: integer
+// counts, so the order is the same whatever order the tiles run in. The second pass writes the sorted coordinates
+// and every node's rank itself (no scatter kernel; the order array only on the epochs that sample the force ratio).
+// Look-back words carry the epoch and the pass in their upper half: within one layout they are never cleared.
+using u16 = std::uint16_t;
+constexpr int WIPT = 16, WTILE = TPB * WIPT, WD = 128;
+__global__ void __launch_bounds__(TPB) whist_kernel(i64 n, i64 B, const float* key, const u32* mm, u32* hist,
+                                                    int par, unsigned long long* ctr) {
+    __shared__ u32 h[2 * WD];
+    for (int t = threadIdx.x; t < 2 * WD; t += TPB) h[t] = 0;
+    if (blockIdx.x == 0) {  // the other epoch's counts start from 0; this epoch's passes take tiles from 0
+        for (int t = threadIdx.x; t < 2 * WD; t += TPB) hist[(par ^ 1) * 2 * WD + t] = 0;
+        if (threadIdx.x == 0) ctr[0] = ctr[1] = 0;
+    }
+    __syncthreads();
+    const float lo = of_ord(~mm[0]), hi = of_ord(mm[1]), scale = bucket_scale(lo, hi, B);
+    for (i64 i = (i64)blockIdx.x * TPB + threadIdx.x; i < n; i += (i64)gridDim.x * TPB) {
+        const u32 b = bucket_of(key[i], lo, scale, B);
+        atomicAdd(&h[b & (WD - 1)], 1u);
+        atomicAdd(&h[WD + (b >> 7)], 1u);
+    }
+    __syncthreads();
+    for (int t = threadIdx.x; t < 2 * WD; t += TPB)
+        if (h[t]) atomicAdd(&hist[par * 2 * WD + t], h[t]);
+}
+// exclusive scan of one value per thread over threads 0..127 (all TPB threads call it)
+__device__ __forceinline__ u32 scan128(u32 v, u32* tmp4) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    u32 x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const u32 y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (w < 4 && lane == 31) tmp4[w] = x;
+    __syncthreads();
+    u32 off = 0;
+    for (int q = 0; q < w && q < 4; ++q) off += tmp4[q];
+    __syncthreads();
+    return off + x - v;
+}
+template <bool LAST>
+__global__ void __launch_bounds__(TPB) wpass_kernel(i64 n, i64 B, int ep, const float* key, const u32* mm,
+                                                    const u16* in_b, const i32* in_v, const u32* hist, int par,
+                                                    unsigned long long* ctr, u64* status, i64 tiles, u16* out_b,
+                                                    i32* out_v, const float2* xy, i32* rank, float2* sorted,
+                                                    i32* order, u32* mm_reset) {
+    constexpr int NW = TPB / 32;
+    constexpr int shift = LAST ? 7 : 0;
+    __shared__ u32 wcnt[NW][WD];
+    __shared__ u32 s_adj[WD], s_toff[WD], tmp4[4];
+    __shared__ u16 sb[WTILE];
+    __shared__ i32 sv[WTILE];
+    __shared__ i64 s_tile;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    if (tid == 0) s_tile = (i64)atomicAdd(ctr + (LAST ? 1 : 0), 1ULL);
+    for (int t = tid; t < NW * WD; t += TPB) (&wcnt[0][0])[t] = 0;
+    __syncthreads();
+    const i64 tile = s_tile, base = tile * WTILE;
+    if (LAST && tile == 0 && tid == 0) mm_reset[0] = mm_reset[1] = 0;  // read by the first pass; key_kernel's next
+    float lo = 0.0f, scale = 0.0f;
+    if (!LAST) {
+        lo = of_ord(~mm[0]);
+        scale = bucket_scale(lo, of_ord(mm[1]), B);
+    }
+    // each warp ranks its 32 * WIPT consecutive nodes, 32 at a time, by digit; peers found by 7 ballots
+    const i64 cb = base + (i64)w * 32 * WIPT;
+    const u32 lt = (1u << lane) - 1u;
+    u32 dg[WIPT], rk[WIPT];
+    u16 bk[WIPT];
+    i32 vv[WIPT];
+#pragma unroll
+    for (int j = 0; j < WIPT; ++j) {
+        const i64 i = cb + j * 32 + lane;
+        const bool ok = i < n;
+        u32 b = 0;
+        i32 v = 0;
+        if (ok) {
+            if (LAST) {
+                b = in_b[i];
+                v = in_v[i];
+            } else {
+                b = bucket_of(key[i], lo, scale, B);
+                v = (i32)i;
+            }
+        }
+        const u32 d = (b >> shift) & (WD - 1);
+        u32 peers = __ballot_sync(0xffffffffu, ok);
+#pragma unroll
+        for (int bit = 0; bit < 7; ++bit) {
+            const u32 m = __ballot_sync(0xffffffffu, (d >> bit) & 1u);
+            peers &= (d >> bit) & 1u ? m : ~m;
+        }
+        const u32 r = ok ? wcnt[w][d] : 0u;
+        __syncwarp();
+        if (ok && !(peers & lt)) wcnt[w][d] = r + __popc(peers);
+        __syncwarp();
+        dg[j] = d;
+        rk[j] = r + __popc(peers & lt);
+        bk[j] = (u16)b;
+        vv[j] = v;
+    }
+    __syncthreads();
+    u32 tot = 0;
+    if (tid < WD)
+        for (int q = 0; q < NW; ++q) {
+            const u32 c = wcnt[q][tid];
+            wcnt[q][tid] = tot;
+            tot += c;
+        }
+    const u32 toff = scan128(tid < WD ? tot : 0u, tmp4);
+    const u32 gstart = scan128(tid < WD ? hist[par * 2 * WD + (LAST ? WD : 0) + tid] : 0u, tmp4);
+    if (tid < WD) {
+        // look-back: tag = epoch, pass, flag (1: this tile's count, 2: count of this tile and all before it)
+        const u32 tag = (u32)ep * 8u + (LAST ? 4u : 0u);
+        u64* st = status + ((LAST ? tiles : 0) + tile) * WD + tid;
+        u32 excl = 0;
+        if (tile) {
+            *(volatile u64*)st = ((u64)(tag + 1) << 32) | tot;
+            for (i64 t = tile - 1;; --t) {
+                const volatile u64* q = status + ((LAST ? tiles : 0) + t) * WD + tid;
+                u64 s;
+                do s = *q;
+                while ((u32)(s >> 32) != tag + 1 && (u32)(s >> 32) != tag + 2);
+                excl += (u32)s;
+                if ((u32)(s >> 32) == tag + 2) break;
+            }
+        }
+        *(volatile u64*)st = ((u64)(tag + 2) << 32) | (excl + tot);
+        s_toff[tid] = toff;
+        s_adj[tid] = gstart + excl - toff;  // modulo 2^32: plus a tile position it is the node's position (< n)
+    }
+    __syncthreads();
+    // through shared memory in the tile's sorted order, so that a digit's nodes go out to consecutive addresses
+#pragma unroll
+    for (int j = 0; j < WIPT; ++j)
+        if (cb + j * 32 + lane < n) {
+            const u32 lp = s_toff[dg[j]] + wcnt[w][dg[j]] + rk[j];
+            sb[lp] = bk[j];
+            sv[lp] = vv[j];
+        }
+    __syncthreads();
+    const int tn = (int)min((i64)WTILE, n - base);
+    for (int s = tid; s < tn; s += TPB) {
+        const u32 b = sb[s];
+        const i32 v = sv[s];
+        const i64 pos = (i64)(s_adj[(b >> shift) & (WD - 1)] + (u32)s);
+        if (LAST) {
+            rank[v] = (i32)pos;
+            sorted[pos] = xy[v];
+            if (order) order[pos] = v;
+        } else {
+            out_b[pos] = (u16)b;
+            out_v[pos] = v;
+        }
+    }
 }
 
 // umap-learn's _sample_negative_force_ratio (layout.cpp's force_ratio): 128 sources, then the scale's update.
@@ -521,24 +667,24 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     Dev<double> d_state(st, 3);
     // hard negatives
     const i64 B = std::min<i64>(16384, std::max<i64>(16, n / 8));
-    int bits = 1;
-    while (((i64)1 << bits) < B) ++bits;
+    static_assert(WD * WD >= 16384, "two 7-bit digits hold every bucket");
+    const i64 tiles = window ? (n + WTILE - 1) / WTILE : 0;
+    const unsigned hist_blocks = std::min(blocks(n), 256u);
     Dev<float> d_key(window ? n : 0);
-    Dev<u32> d_mm(window ? 2 : 0);
-    Dev<u32> d_bucket(window ? n : 0), d_bucket2(window ? n : 0);
-    Dev<i32> d_iota(window ? n : 0), d_porder(window ? n : 0), d_rank(window ? n : 0);
+    Dev<u32> d_mm(window ? 2 : 0), d_hist(window ? 4 * WD : 0);
+    Dev<unsigned long long> d_ctr(window ? 2 : 0);
+    Dev<u64> d_status(2 * tiles * WD);
+    Dev<u16> d_b1(window ? n : 0);
+    Dev<i32> d_v1(window ? n : 0), d_porder(window ? n : 0), d_rank(window ? n : 0);
     Dev<float2> d_sorted(window ? n : 0);
     Dev<double> d_lr(window ? 128 : 0);
     Dev<int> d_ok(window ? 128 : 0);
-    size_t tmp_sort = 0;
-    if (window) {
-        // SortPairs without a DoubleBuffer leaves its input alone: the indices are written once
-        CK(cub::DeviceRadixSort::SortPairs(nullptr, tmp_sort, d_bucket.p, d_bucket2.p, d_iota.p, d_porder.p, (int)n,
-                                           0, bits));
-        iota_kernel<<<blocks(n), TPB>>>(n, d_iota.p);
-        CK(cudaMemset(d_mm.p, 0, 2 * sizeof(u32)));
+    if (window) {  // pool memory comes back as it was left: look-back words of an earlier level could match a tag
+        CK(cudaMemsetAsync(d_mm.p, 0, 2 * sizeof(u32)));
+        CK(cudaMemsetAsync(d_hist.p, 0, 4 * WD * sizeof(u32)));
+        CK(cudaMemsetAsync(d_ctr.p, 0, 2 * sizeof(unsigned long long)));
+        CK(cudaMemsetAsync(d_status.p, 0, 2 * tiles * WD * sizeof(u64)));
     }
-    Dev<char> d_tmp(std::max(tmp_sort, (size_t)1));
     if (vb) report("cuda upload", t0);
     Clock t1 = clock_now();
 
@@ -589,13 +735,17 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     float2 *cur = d_xy.p, *nxt = d_out.p;
     for (int ep = 1; ep < E; ++ep) {
         if (window) {
+            const bool fr = p.adapt && ep >= 10 && ep <= E / 2 && ep % 10 == 0;
+            const int par = ep & 1;
             key_kernel<<<blocks(n), TPB>>>(n, cur, d_steps.p, ep, d_key.p, d_mm.p);
-            bucket_kernel<<<blocks(n), TPB>>>(n, B, d_key.p, d_mm.p, d_bucket.p);
-            size_t t = tmp_sort;
-            CK(cub::DeviceRadixSort::SortPairs(d_tmp.p, t, d_bucket.p, d_bucket2.p, d_iota.p, d_porder.p, (int)n, 0,
-                                               bits));
-            scatter_kernel<<<blocks(n), TPB>>>(n, d_porder.p, cur, d_rank.p, d_sorted.p, d_mm.p);
-            if (p.adapt && ep >= 10 && ep <= E / 2 && ep % 10 == 0) {
+            whist_kernel<<<hist_blocks, TPB>>>(n, B, d_key.p, d_mm.p, d_hist.p, par, d_ctr.p);
+            wpass_kernel<false><<<(unsigned)tiles, TPB>>>(n, B, ep, d_key.p, d_mm.p, nullptr, nullptr, d_hist.p, par,
+                                                          d_ctr.p, d_status.p, tiles, d_b1.p, d_v1.p, nullptr, nullptr,
+                                                          nullptr, nullptr, nullptr);
+            wpass_kernel<true><<<(unsigned)tiles, TPB>>>(n, B, ep, nullptr, nullptr, d_b1.p, d_v1.p, d_hist.p, par,
+                                                         d_ctr.p, d_status.p, tiles, nullptr, nullptr, cur, d_rank.p,
+                                                         d_sorted.p, fr ? d_porder.p : nullptr, d_mm.p);
+            if (fr) {
                 fr_sample_kernel<<<128, 1>>>(n, Reff, cur, d_porder.p, d_steps.p, ep, p.a, p.b, p.gamma, d_lr.p, d_ok.p);
                 fr_update_kernel<<<1, 128>>>(d_lr.p, d_ok.p, d_state.p);
             }

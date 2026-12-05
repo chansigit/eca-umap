@@ -1490,6 +1490,25 @@ which is not merged or released; run directory `$RUNS/eca-umap-20261203/gpu`.
   in the host's order, then sorts each axis with CUB and reads the two order statistics each quantile needs. They
   are the values `nth_element` picks, so the factor is the same. Kidney: 12 ms -> 1 ms. Bit-identical to v14 on all
   four sets (dev A30 slice), and the suite passes there.
+- **v19: the hard negatives' order by our own two-pass sort** (`whist_kernel`, `wpass_kernel`). One kernel counts
+  both 7-bit digits of every bucket. Each pass ranks a tile of 4,096 nodes by its digit, in node order: a warp per
+  512 nodes, peers found by 7 ballots. It finds the earlier tiles' counts by a decoupled look-back over integer
+  counts, so the order does not depend on the order the tiles run in. Then it writes out through shared memory.
+  The second pass writes the sorted coordinates and the ranks itself, so the scatter kernel is gone. The order is
+  the same stable order by bucket, then index: layouts bit-identical to v14 (lung, pbmc, lymph, kidney) and to v17
+  (kidney_x4), suite passing (dev A30 slice).
+  - L40S, A/B in one allocation (job 54806330), main layout at 1200 epochs: kidney 0.384 -> 0.364 s, kidney_x4
+    1.188 -> 1.170 s; lymph (no window) 0.075 s both.
+  - Per kidney epoch (nsys, job 54806382, medians in µs):
+
+    | | key | buckets, histogram, scan | pass 1 | pass 2 + scatter | sum | launches |
+    |---|---|---|---|---|---|---|
+    | CUB (v18) | 5.2 | 3.6 + 4.7 + 1.4 | 11.5 | 11.5 + 20.2 | 58 | 7 |
+    | ours (v19) | 5.3 | 6.0 | 13.0 | 29.7 | 54 | 4 |
+
+    The kernels save 4 µs, the three launches fewer about 13 µs. The second pass's random reads and writes (each node's
+    position and its rank) are most of its time; the earlier estimate of 30 to 35 µs for the whole step assumed they
+    would get cheaper, and they did not.
 - **Rejected: 16-bit bucket keys for the hard negatives' sort** (2 + 4 bytes an element a pass instead of 4 + 4).
   On a dev A30 slice kidney's layout took 4.205 s against 4.188 s, both twice, with the same bits; CUB's 16-bit
   path is no faster there. Not measured on a full GPU.
