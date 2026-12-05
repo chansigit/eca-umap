@@ -1,10 +1,16 @@
 # The C++ core is built once for the baseline x86-64; the epoch kernel (src/kernel.cpp) once per CPU family,
 # each object with its own -march, all linked into eca_umap._core. src/dispatch.cpp picks a kernel at run time.
 import os
+import platform
+import sys
 
 from Cython.Build import cythonize
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
+
+# The kernels are x86-64 code (-march per CPU family, intrinsics) and the threads use Linux's CPU sets.
+if not sys.platform.startswith("linux") or platform.machine().lower() not in ("x86_64", "amd64"):
+    raise RuntimeError(f"eca-umap builds on x86-64 Linux only, not {sys.platform} {platform.machine()}")
 
 COMMON = ["-O3", "-std=c++17", "-fopenmp", "-fno-math-errno", "-fno-trapping-math", "-fvisibility=hidden"]
 COMMON.append("-g1" if os.environ.get("ECA_UMAP_LINES") else "-g0")  # line tables for perf annotate

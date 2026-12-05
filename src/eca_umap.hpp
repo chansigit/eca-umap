@@ -3,9 +3,11 @@
 // Everything random is a hash of (seed, stream, counters), never a stream shared by threads, so a result depends
 // on the seed only, not on the number of threads.
 #pragma once
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <vector>
 
 namespace eu {
@@ -30,6 +32,26 @@ struct CsrD {
     std::vector<i64> ptr;
     std::vector<i32> idx;
     std::vector<double> w;
+};
+
+// An exception cannot leave an OpenMP region: inside one, run() keeps the first and the region carries on (loops
+// skip their work once failed()); rethrow() after the region throws it on the calling thread.
+struct OmpError {
+    std::exception_ptr e;
+    std::atomic<bool> set{false};
+    template <class F>
+    void run(F&& f) noexcept {
+        try {
+            f();
+        } catch (...) {
+            bool no = false;
+            if (set.compare_exchange_strong(no, true)) e = std::current_exception();
+        }
+    }
+    bool failed() const { return set.load(std::memory_order_relaxed); }
+    void rethrow() const {
+        if (e) std::rethrow_exception(e);
+    }
 };
 
 // ---------------------------------------------------------------- hashing
@@ -138,7 +160,7 @@ Csr fuzzy_graph(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fi
 struct UmapParams {
     double a = 1.577, b = 0.895, gamma = 1.0, alpha0 = 1.0;
     double init_scale = 0.15;  // umap-learn's init_scale_factor (its default 1)
-    int n_epochs = 0;       // 0: 500 up to 10,000 nodes, else 1200 (umap-learn: 200)
+    int n_epochs = -1;      // < 0: 500 up to 10,000 nodes, else 1200 (umap-learn: 200); 0: no optimization
     int nsr = 5;
     i64 nsel = 200000;
     u64 seed = 0;
@@ -152,6 +174,19 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
           const UmapParams& p, float* out);
 
 // ---------------------------------------------------------------- kernels (one build per CPU family)
+// Per-thread buffers of the optimized epoch kernels, allocated once per optimization (not per epoch, and not inside
+// a parallel region, so a failed allocation throws on the calling thread). Block t, 64-byte aligned, belongs to
+// thread t of an epoch's team: d floats (partner weights), c (x differences), c (y differences), d ints (partner
+// nodes), d ints (firing counts), with room for a block of padding lanes after each.
+struct EpochScratch {
+    i64 d = 0, c = 0;
+    std::vector<float*> blocks;
+    EpochScratch(int threads, i64 max_degree, i64 max_neg);
+    ~EpochScratch();
+    EpochScratch(const EpochScratch&) = delete;
+    EpochScratch& operator=(const EpochScratch&) = delete;
+};
+
 struct EpochArgs {
     i64 n = 0;
     const i64* ptr = nullptr;
@@ -169,8 +204,11 @@ struct EpochArgs {
     float a = 0, b = 0, attr_scale = 1, rep_k = 0, inv_gamma = 1, gcap = 1;
     float alpha = 0, b1 = 0, b2 = 0, inv_bc1 = 1, inv_bc2 = 1;
     int max_degree = 0;
+    i64 max_neg = 0;                // bound of a row's negatives in one epoch (EpochScratch's capacity)
+    const EpochScratch* scratch = nullptr;
     int threads = 1;
 };
+
 using EpochFn = void (*)(const EpochArgs&);
 EpochFn epoch_kernel();             // chosen once from the CPU (or ECA_UMAP_ARCH)
 const char* epoch_kernel_name();

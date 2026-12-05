@@ -4,7 +4,7 @@
 # general  Linux x86-64 wheels for CPython 3.9 to 3.13, built in quay.io/pypa/manylinux_2_28_x86_64 (glibc 2.28 or
 #          newer), version as in pyproject.toml: what `pip install` takes from a release.
 # image    one CPython 3.12 wheel for ECA-RSI's compute image, built in python:3.12-trixie as eca-harmony's is; the
-#          version gets the commit (0.1.0+g1234567) so the wheel names its source.
+#          version gets the commit (0.1.1+g1234567) so the wheel names its source.
 # auditwheel puts libgomp into each wheel. setup.py compiles the epoch kernel for every CPU family whatever the build
 # machine, so any x86-64 machine can build. Images: MANYLINUX_IMG and TRIXIE_IMG (.sif files; pulled when missing).
 # The build dependencies come from PyPI. The export stays in $TMPDIR (printed).

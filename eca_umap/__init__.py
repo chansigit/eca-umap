@@ -5,17 +5,51 @@
 The result depends on the seed, not on the number of threads.
 """
 
+import operator
 from functools import lru_cache
+from importlib import metadata
 
 import numpy as np
 import scipy.sparse as sp
 
 from . import _core
 
-__version__ = "0.1.0"
+try:  # the distribution's version: the image wheel's carries its commit (0.1.1+g<commit>)
+    __version__ = metadata.version("eca-umap")
+except metadata.PackageNotFoundError:  # an in-place build
+    __version__ = "0.1.1"
 __all__ = ["umap", "fuzzy_graph", "find_ab_params", "kernel_name"]
 
 ANCHOR_SAMPLE = 16384
+MAX_NODES = 2**31 - 1  # node ids are int32
+
+
+def _count(name, v, lo):
+    """v as an int >= lo (an integer type, not a bool or a float)."""
+    if isinstance(v, (bool, np.bool_)):
+        raise TypeError(f"{name} must be an integer")
+    try:
+        v = operator.index(v)
+    except TypeError:
+        raise TypeError(f"{name} must be an integer") from None
+    if v < lo:
+        raise ValueError(f"{name} must be at least {lo}")
+    return v
+
+
+def _real(name, v, positive):
+    """v as a finite float, > 0 (positive) or >= 0."""
+    v = float(v)
+    if not np.isfinite(v) or v < 0 or (positive and v == 0):
+        raise ValueError(f"{name} must be finite and {'greater than' if positive else 'at least'} zero")
+    return v
+
+
+def _finite(x, name, rows=65536):
+    """All of x is finite, checked a block of rows at a time (no n x d mask)."""
+    for s in range(0, x.shape[0], rows):
+        if not np.isfinite(x[s : s + rows]).all():
+            raise ValueError(f"{name} must be finite")
 
 
 def kernel_name():
@@ -42,22 +76,34 @@ def find_ab_params(spread=1.0, min_dist=0.1):
 def fuzzy_graph(knn_indices, knn_dists, *, fix_self_nn=False, num_threads=1):
     """umap-learn's fuzzy simplicial set of a kNN table, as a symmetric CSR matrix (float32).
 
-    By umap-learn's convention each row of the table starts with the node itself. With fix_self_nn=True the
-    table holds neighbours only, and each row gets the node itself first (distance 0).
+    By umap-learn's convention each row of the table starts with the node itself (column 0 is skipped in the
+    bandwidth search, whatever it holds). With fix_self_nn=True the table holds neighbours only, and each row gets
+    the node itself first (distance 0). Indices are integers in [-1, n); -1 marks a missing neighbour, which counts
+    nowhere (its distance is ignored). A row may not name the same neighbour twice. Distances are finite and
+    non-negative.
     """
+    num_threads = _count("num_threads", num_threads, 1)
+    knn_indices = np.asarray(knn_indices)
+    if not np.issubdtype(knn_indices.dtype, np.integer):
+        raise TypeError("knn_indices must be an integer array")
     knn_indices = np.ascontiguousarray(knn_indices, dtype=np.int64)
     knn_dists = np.ascontiguousarray(knn_dists, dtype=np.float32)
     if knn_indices.ndim != 2 or knn_indices.shape != knn_dists.shape:
         raise ValueError(
             "knn_indices and knn_dists must be 2-D arrays of the same shape"
         )
-    n = knn_indices.shape[0]
+    n, k = knn_indices.shape
+    if k < 1:
+        raise ValueError("the kNN table needs at least one column")
+    if n > MAX_NODES:
+        raise ValueError(f"at most {MAX_NODES} nodes")
     if knn_indices.size and (knn_indices.min() < -1 or knn_indices.max() >= n):
         raise ValueError("knn_indices must lie in [-1, n)")
-    if not np.isfinite(knn_dists).all():
-        raise ValueError("knn_dists must be finite")
+    _finite(knn_dists, "knn_dists")
+    if knn_dists.size and knn_dists.min() < 0:
+        raise ValueError("knn_dists must be non-negative")
     ptr, idx, w = _core.fuzzy_graph_csr(
-        knn_indices, knn_dists, bool(fix_self_nn), int(num_threads)
+        knn_indices, knn_dists, bool(fix_self_nn), num_threads
     )
     return sp.csr_matrix((w, idx, ptr), shape=(n, n))
 
@@ -67,7 +113,7 @@ def _anchor(data, seed):
     the PCA's shape (umap-learn scales each axis by itself): they orient the layout and place the coarsest level.
 
     Exact PCA of the sample (umap-learn uses a randomized SVD); the sign of each axis puts its largest loading
-    positive, as scikit-learn's PCA does.
+    positive, as scikit-learn's PCA does. `data` must be finite (checked by the caller).
     """
     n = data.shape[0]
     if n > ANCHOR_SAMPLE:
@@ -78,9 +124,12 @@ def _anchor(data, seed):
     else:
         sample = None
         x = np.asarray(data, dtype=np.float64)
-    if not np.isfinite(x).all():
-        raise ValueError("data must be finite")
     x = x - x.mean(axis=0)
+    # coordinates of extreme magnitude are brought near 1 by a power of 2 (exact): the projection below is cast to
+    # float32, where 1e40 is infinite and 1e-40 denormal. Other data are not touched, so their anchors stay the same.
+    m = float(np.abs(x).max()) if x.size else 0.0
+    if m > 1e30 or 0.0 < m < 1e-30:
+        x = x * 2.0 ** -np.ceil(np.log2(m))
     _, v = np.linalg.eigh(x.T @ x)
     v = v[:, ::-1][:, :2]
     signs = np.sign(v[np.argmax(np.abs(v), axis=0), [0, 1]])
@@ -90,6 +139,8 @@ def _anchor(data, seed):
     span = float(a.max())
     if span > 0.0:
         a *= np.float32(10.0 / span)
+    if not np.isfinite(a).all():
+        raise ValueError("the PCA of data is not finite")
     return np.ascontiguousarray(a), sample
 
 
@@ -115,9 +166,11 @@ def umap(
 ):
     """UMAP layout (n x 2, float32) of `data` (n x d, d >= 2: PCA or batch-corrected coordinates).
 
-    Give the fuzzy graph (`graph`, e.g. scanpy's connectivities) or a kNN table (`knn_indices`, `knn_dists`,
-    see fuzzy_graph). `data` only orients the layout: the initialization is anchored on its PCA. Nodes without
-    edges get NaN. n_epochs None: 500 up to 10,000 nodes, else 1200 (umap-learn: 200).
+    Give the fuzzy graph (`graph`, e.g. scanpy's connectivities: symmetric, finite non-negative weights; symmetry
+    is not checked) or a kNN table (`knn_indices`, `knn_dists`, see fuzzy_graph). `data` (finite) only orients the
+    layout: the initialization is anchored on its PCA. Nodes without edges get NaN. n_epochs None: 500 up to 10,000
+    nodes, else 1200 (umap-learn: 200); 0: the scaled initialization, no optimization. Runs of at most 10 epochs
+    drop the edges a run of the default length would never use (umap-learn: those of its 200).
 
     init_scale: umap-learn's init_scale_factor, the size of the start against umap-learn 0.6's (default 0.15,
     umap-learn's 1). From the smaller start, groups loosely tied to the rest end next to it, as in the 0.5
@@ -133,6 +186,19 @@ def umap(
     if data.ndim != 2 or data.shape[1] < 2:
         raise ValueError("data must be an n x d array with d >= 2")
     n = data.shape[0]
+    if n > MAX_NODES:
+        raise ValueError(f"at most {MAX_NODES} nodes")
+    num_threads = _count("num_threads", num_threads, 1)
+    n_epochs = -1 if n_epochs is None else _count("n_epochs", n_epochs, 0)
+    nsr = _count("negative_sample_rate", negative_sample_rate, 0)
+    nsel = _count("negative_selection_range", negative_selection_range, 1)
+    min_dist = _real("min_dist", min_dist, False)
+    spread = _real("spread", spread, True)
+    learning_rate = _real("learning_rate", learning_rate, True)
+    # 0 would make the start's size 0 (init_scale x log2(repulsion_strength + 1)): every node at the origin
+    repulsion_strength = _real("repulsion_strength", repulsion_strength, True)
+    init_scale = _real("init_scale", init_scale, True)
+    _finite(data, "data")
     if graph is None:
         if knn_indices is None or knn_dists is None:
             raise ValueError("give graph, or knn_indices and knn_dists")
@@ -142,32 +208,34 @@ def umap(
     graph = sp.csr_matrix(graph)
     if graph.shape != (n, n):
         raise ValueError(f"graph is {graph.shape}, data has {n} rows")
+    # the whole structure before anything reads it: indptr from 0, non-decreasing, up to nnz; indices in [0, n)
+    graph.check_format(full_check=True)
     if not graph.has_canonical_format:
         graph = graph.copy()
         graph.sum_duplicates()
-    w = np.asarray(graph.data, dtype=np.float32)
+    w = np.ascontiguousarray(graph.data, dtype=np.float32)
     if not np.isfinite(w).all() or (w < 0).any():
         raise ValueError("graph weights must be finite and non-negative")
-    if not (np.isfinite(init_scale) and init_scale > 0):
-        raise ValueError("init_scale must be finite and greater than zero")
-    a, b = find_ab_params(float(spread), float(min_dist))
+    if n == 0:
+        return np.empty((0, 2), dtype=np.float32)
+    a, b = find_ab_params(spread, min_dist)
     anchor, sample = _anchor(data, seed)
     return _core.layout(
-        np.asarray(graph.indptr, dtype=np.int64),
-        np.asarray(graph.indices, dtype=np.int32),
+        np.ascontiguousarray(graph.indptr, dtype=np.int64),
+        np.ascontiguousarray(graph.indices, dtype=np.int32),
         w,
         anchor,
         sample,
         a,
         b,
-        0 if n_epochs is None else int(n_epochs),
-        float(repulsion_strength),
-        float(learning_rate),
-        int(negative_sample_rate),
-        int(negative_selection_range),
+        n_epochs,
+        repulsion_strength,
+        learning_rate,
+        nsr,
+        nsel,
         int(seed) & 0xFFFFFFFFFFFFFFFF,
-        int(num_threads),
+        num_threads,
         int(_kernel),
         bool(pin_threads),
-        float(init_scale),
+        init_scale,
     )

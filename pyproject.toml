@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=64", "wheel", "Cython>=3.0"]
+requires = ["setuptools>=77", "wheel", "Cython>=3.0"]  # 77: the SPDX license string
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "eca-umap"
-version = "0.1.0"
+version = "0.1.1"
 description = "UMAP layouts after umap-learn 0.6 (recursive initialization + Adam), multithreaded C++ on the CPU"
 readme = "README.md"
 requires-python = ">=3.9"

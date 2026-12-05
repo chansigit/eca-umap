@@ -113,35 +113,41 @@ CsrD summed(const std::vector<i64>& wptr, const std::vector<i32>& widx, const st
     std::vector<int> who(parts);
     std::vector<std::vector<i32>> qb(std::max(threads, 1));
     std::vector<std::vector<double>> wb(std::max(threads, 1));
+    OmpError err;
 #pragma omp parallel num_threads(threads) if (threads > 1)
     {
         const int me = omp_get_thread_num();
         std::vector<i32>& Qs = qb[me];
         std::vector<double>& Ws = wb[me];
-        std::vector<double> acc(parts, 0.0);
+        std::vector<double> acc;
         std::vector<i32> touched;
+        err.run([&] { acc.assign(parts, 0.0); });
 #pragma omp for schedule(dynamic, 64)
         for (i64 P = 0; P < parts; ++P) {
-            touched.clear();
-            for (i64 t = pptr[P]; t < pptr[P + 1]; ++t) {
-                const i32 i = members[t];
-                for (i64 e = wptr[i]; e < wptr[i + 1]; ++e) {
-                    const i32 Q = lab[widx[e]];
-                    if (acc[Q] == 0.0) touched.push_back(Q);
-                    acc[Q] += (double)ww[e];
+            if (err.failed()) continue;
+            err.run([&] {
+                touched.clear();
+                for (i64 t = pptr[P]; t < pptr[P + 1]; ++t) {
+                    const i32 i = members[t];
+                    for (i64 e = wptr[i]; e < wptr[i + 1]; ++e) {
+                        const i32 Q = lab[widx[e]];
+                        if (acc[Q] == 0.0) touched.push_back(Q);
+                        acc[Q] += (double)ww[e];
+                    }
                 }
-            }
-            std::sort(touched.begin(), touched.end());
-            who[P] = me;
-            at[P] = (i64)Qs.size();
-            len[P] = (i64)touched.size();
-            for (i32 Q : touched) {
-                Qs.push_back(Q);
-                Ws.push_back(acc[Q]);
-                acc[Q] = 0.0;
-            }
+                std::sort(touched.begin(), touched.end());
+                who[P] = me;
+                at[P] = (i64)Qs.size();
+                len[P] = (i64)touched.size();
+                for (i32 Q : touched) {
+                    Qs.push_back(Q);
+                    Ws.push_back(acc[Q]);
+                    acc[Q] = 0.0;
+                }
+            });
         }
     }
+    err.rethrow();
     for (i64 P = 0; P < parts; ++P) S.ptr[P + 1] = S.ptr[P] + len[P];
     S.idx.resize(S.ptr[parts]);
     S.w.resize(S.ptr[parts]);
@@ -200,6 +206,7 @@ Csr transition(const CsrD& S, int threads) {
 
 Coarse coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed, int threads) {
     const i64 n = G.n;
+    threads = std::max(threads, 1);
     Coarse C;
     C.parts = parts;
     // weighted degrees: float32 row sums in row order, as scipy's csr sum
@@ -244,31 +251,36 @@ Coarse coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed, int threads) {
         const int Tc = (int)std::min<i64>(threads, std::max<i64>(1, nc / 256));
         const int chunk = (int)std::min<i64>(1024, std::max<i64>(16, nc / (8 * (i64)Tc)));
         i64 newly = 0;
+        OmpError err;
 #pragma omp parallel num_threads(team(Tc)) if (Tc > 1) reduction(+ : newly)
         {
-            std::vector<float> vote(parts, 0.0f);
+            std::vector<float> vote;
             std::vector<i32> seen;
+            err.run([&] { vote.assign(parts, 0.0f); });
 #pragma omp for schedule(dynamic, chunk)
             for (i64 c = 0; c < nc; ++c) {
-                const i32 i = cand[c];
-                seen.clear();
-                double total = 0.0;
-                for (i64 e = G.ptr[i]; e < G.ptr[i + 1]; ++e) {
-                    total += (double)G.w[e];
-                    const i32 l = lab[G.idx[e]];
-                    if (l < 0) continue;
-                    if (vote[l] == 0.0f) seen.push_back(l);
-                    vote[l] += G.w[e];
-                }
-                double best = top ? 1.0 : SHARE * total;
-                i32 pick = -1;
-                for (i32 l : seen) {
-                    const double v = (double)vote[l];
-                    if (v > best) { best = v; pick = l; }
-                    else if (v == best) pick = l;
-                    vote[l] = 0.0f;
-                }
-                res[c] = pick;
+                if (err.failed()) continue;
+                err.run([&] {
+                    const i32 i = cand[c];
+                    seen.clear();
+                    double total = 0.0;
+                    for (i64 e = G.ptr[i]; e < G.ptr[i + 1]; ++e) {
+                        total += (double)G.w[e];
+                        const i32 l = lab[G.idx[e]];
+                        if (l < 0) continue;
+                        if (vote[l] == 0.0f) seen.push_back(l);
+                        vote[l] += G.w[e];
+                    }
+                    double best = top ? 1.0 : SHARE * total;
+                    i32 pick = -1;
+                    for (i32 l : seen) {
+                        const double v = (double)vote[l];
+                        if (v > best) { best = v; pick = l; }
+                        else if (v == best) pick = l;
+                        vote[l] = 0.0f;
+                    }
+                    res[c] = pick;
+                });
             }
             // (all votes read the labels of the previous iteration: the loop above ends with a barrier)
 #pragma omp for schedule(static)
@@ -284,6 +296,7 @@ Coarse coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed, int threads) {
                 }
             }
         }
+        err.rethrow();
         if (newly == 0) break;
         unlabelled -= newly;
         // the next candidates: the marked nodes in node order, counted per block, then written and unmarked
@@ -354,13 +367,13 @@ void expand(const Csr& G, const i32* lab, const float* Y, double* out, int threa
             const double w = G.w[e];
             const i32 l = lab[G.idx[e]];
             tw += w;
-            s0 += w * (double)Y[2 * l];
-            s1 += w * (double)Y[2 * l + 1];
+            s0 += w * (double)Y[2 * (i64)l];
+            s1 += w * (double)Y[2 * (i64)l + 1];
         }
         if (tw > 0.0) { s0 /= tw; s1 /= tw; }
         const i32 o = lab[i];
-        out[2 * i] = 0.5 * (s0 + (double)Y[2 * o]);
-        out[2 * i + 1] = 0.5 * (s1 + (double)Y[2 * o + 1]);
+        out[2 * i] = 0.5 * (s0 + (double)Y[2 * (i64)o]);
+        out[2 * i + 1] = 0.5 * (s1 + (double)Y[2 * (i64)o + 1]);
     }
 }
 
@@ -421,7 +434,7 @@ std::vector<float> level(const Csr& G, CsrD&& L, bool top, const std::vector<flo
         for (i64 i = 0; i < n; ++i) {
             const i64 k = S.at(i);
             if (k < 0) continue;
-            const i32 P = C.labels[i];
+            const i64 P = C.labels[i];
             acc[2 * P] += inv[P] * (double)D[2 * k];
             acc[2 * P + 1] += inv[P] * (double)D[2 * k + 1];
         }

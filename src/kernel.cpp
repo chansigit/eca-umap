@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <vector>
 
+#include <omp.h>
+
 #include "eca_umap.hpp"
 
 
@@ -113,24 +115,6 @@ inline __m256i negatives_v(__m256 r, __m256i k, __m256 nf, __m256 rcn) {
 }
 #endif
 
-// Per-thread buffers, 64-byte aligned.
-struct Buffers {
-    float *rb, *bx, *by;
-    i32 *jb, *kb;
-    void* mem;
-    Buffers(size_t deg, size_t neg) {
-        const size_t d = (deg + VW + 15) & ~(size_t)15, q = (neg + VW + 15) & ~(size_t)15, c = d + q;
-        mem = std::aligned_alloc(64, 4 * (d * 3 + 2 * c));
-        float* f = (float*)mem;
-        rb = f;
-        bx = f + d;
-        by = bx + c;
-        jb = (i32*)(by + c);
-        kb = jb + d;
-    }
-    ~Buffers() { std::free(mem); }
-};
-
 void epoch(const EpochArgs& A) {
     const i64 n = A.n;
     const int nf = A.epoch;
@@ -138,13 +122,13 @@ void epoch(const EpochArgs& A) {
     const float a = A.a, b = A.b, att_k = -2.0f * A.a * A.b * A.attr_scale;
     const float K = A.rep_k, ig = A.inv_gamma, gcap = A.gcap, gi = A.gcap * A.inv_gamma, igg = ig * ig;
     const float b1 = A.b1, b2 = A.b2, alpha = A.alpha, ibc1 = A.inv_bc1, ibc2 = A.inv_bc2;
-    const int max_neg = A.max_degree * ((int)std::ceil(2.0f * rcn) + 2) + 16;
+    const i64 max_neg = A.max_neg;  // optimize_layout bounds it far below INT_MAX
     const float* xy = A.xy;
     // a thread per 16,384 edges and at least 64 nodes (a coarse level of a few thousand nodes still has a lot of
     // work per epoch), in chunks small enough to share the nodes out evenly. A pinned team (api.cpp) takes a level
     // from 2 x 4,096 edges on: its threads cannot be stacked, so small levels gain from it (experiments.md)
     const i64 per = pinned_team > 1 ? 4096 : 16384;
-    const int T = (int)std::min<i64>(A.threads, std::max<i64>(1, std::min<i64>(n / 64, A.ptr[n] / per)));
+    const int T = (int)std::min<i64>(std::max(A.threads, 1), std::max<i64>(1, std::min<i64>(n / 64, A.ptr[n] / per)));
     const int chunk = (int)std::min<i64>(256, std::max<i64>(16, n / (8 * (i64)T)));
 #if defined(__AVX2__)
     const i64 nnz = A.ptr[n];
@@ -152,14 +136,16 @@ void epoch(const EpochArgs& A) {
 #endif
 #pragma omp parallel num_threads(team(T)) if (T > 1)
     {
-        Buffers B(A.max_degree, max_neg);
+        // this thread's block of the scratch (EpochScratch): rb, bx, by, jb, kb
+        float* const blk = A.scratch->blocks[omp_get_thread_num()];
+        const i64 bd = A.scratch->d, bc = A.scratch->c;
 #if !defined(__AVX2__)
-        float* __restrict rb = (float*)__builtin_assume_aligned(B.rb, 64);
-        i32* __restrict kb = (i32*)__builtin_assume_aligned(B.kb, 64);
+        float* __restrict rb = (float*)__builtin_assume_aligned(blk, 64);
+        i32* __restrict kb = (i32*)__builtin_assume_aligned((i32*)(blk + bd + 2 * bc) + bd, 64);
 #endif
-        float* __restrict bx = (float*)__builtin_assume_aligned(B.bx, 64);
-        float* __restrict by = (float*)__builtin_assume_aligned(B.by, 64);
-        i32* __restrict jb = (i32*)__builtin_assume_aligned(B.jb, 64);
+        float* __restrict bx = (float*)__builtin_assume_aligned(blk + bd, 64);
+        float* __restrict by = (float*)__builtin_assume_aligned(blk + bd + bc, 64);
+        i32* __restrict jb = (i32*)__builtin_assume_aligned((i32*)(blk + bd + 2 * bc), 64);
 #pragma omp for schedule(dynamic, chunk)
         for (i64 i = 0; i < n; ++i) {
             const float xi = xy[2 * i], yi = xy[2 * i + 1];
@@ -221,11 +207,11 @@ void epoch(const EpochArgs& A) {
                 for (int l = 0; l < VW; ++l) Q += qv[l];
             }
 #endif
-            if (Q > max_neg) Q = max_neg;  // cannot happen with the schedule's bound; guards the buffers
+            if (Q > max_neg) Q = (int)max_neg;  // cannot happen with the schedule's bound; guards the buffers
             for (int t = 0; t < na; ++t) {
                 const i32 j = jb[t];
-                bx[t] = xi - xy[2 * j];
-                by[t] = yi - xy[2 * j + 1];
+                bx[t] = xi - xy[2 * (i64)j];
+                by[t] = yi - xy[2 * (i64)j + 1];
             }
             if (Q) {
                 const u32 rs = row_salt(A.salt, i);
@@ -243,8 +229,8 @@ void epoch(const EpochArgs& A) {
                 // one by one cost more loads than the scalar hash (experiments.md, c3)
                 for (int q = 0; q < Q; ++q) {
                     const i32 k = (i32)(base + below(neg_hash(rs, (u32)q), range));
-                    ox[q] = xi - src[2 * k];
-                    oy[q] = yi - src[2 * k + 1];
+                    ox[q] = xi - src[2 * (i64)k];
+                    oy[q] = yi - src[2 * (i64)k + 1];
                 }
             }
             const int m = na + Q, mp = (m + VW - 1) / VW * VW;

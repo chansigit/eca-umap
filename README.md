@@ -14,7 +14,8 @@ pip install eca-umap
 ```
 
 PyPI has wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.04 and later), CPython 3.9 to
-3.13; the GitHub releases carry the same wheels. Elsewhere build from source (below).
+3.13; the GitHub releases carry the same wheels. Other x86-64 Linux systems can build from source (below); other
+CPUs and systems are not supported.
 
 ## Use
 
@@ -36,7 +37,9 @@ Without a graph, give a kNN table instead: `eca_umap.umap(X, knn_indices=idx, kn
 umap-learn's convention each row starts with the cell itself; `fix_self_nn=True` takes tables that hold
 neighbours only. `eca_umap.fuzzy_graph(...)` returns the graph alone.
 
-Parameters follow umap-learn: `min_dist`, `spread`, `n_epochs` (500 up to 10,000 cells, else 1200),
+Parameters follow umap-learn: `min_dist`, `spread`, `n_epochs` (500 up to 10,000 cells, else 1200; 0 returns the
+scaled initialization; runs of at most 10 epochs drop the edges a default run would never use, umap-learn those of
+its 200),
 `learning_rate`, `repulsion_strength`, `negative_sample_rate`, `negative_selection_range` (hard negatives
 above 200,000 cells), `init_scale` (umap-learn's `init_scale_factor`) and `seed`.
 
@@ -119,13 +122,23 @@ Every experiment behind these numbers, kept or rejected, is in [docs/experiments
 ## Build
 
 ```bash
-pip install .            # needs g++ with OpenMP, Cython 3, numpy, scipy
+pip install .            # x86-64 Linux; needs g++ with OpenMP, Cython 3, numpy, scipy
 pytest tests             # with umap-learn 0.6 reference values stored in tests/data
 ```
 
 The release wheels come from `tools/build-wheels.sh` (apptainer): `general` builds them in the manylinux_2_28
 image for CPython 3.9 to 3.13; `image` builds one CPython 3.12 wheel in python:3.12-trixie for ECA-RSI's compute
-image, its version marked with the commit (`0.1.0+g<commit>`).
+image, its version marked with the commit (`0.1.1+g<commit>`; `eca_umap.__version__` reports it).
+
+## Changes
+
+- **0.1.1**: invalid input is rejected with an error instead of reaching the C++ code (a malformed CSR graph,
+  `num_threads` below 1, float or repeated neighbour ids in a kNN table, NaN in any row of `data`, non-finite or
+  out-of-range parameters); `n_epochs=0` returns the initialization; missing neighbours (-1) no longer move the
+  bandwidth; strided CSR arrays are accepted; 64-bit offsets throughout; the epoch buffers are allocated once per
+  layout, and a failed allocation is an error, not a crash. Valid input gives the same layouts as 0.1.0, bit for
+  bit.
+- **0.1.0**: first release.
 
 ## License
 

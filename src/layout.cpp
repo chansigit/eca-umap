@@ -4,10 +4,36 @@
 #include "eca_umap.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <cstdlib>
+#include <new>
+#include <memory>
 #include <numeric>
+#include <stdexcept>
 
 namespace eu {
+
+EpochScratch::EpochScratch(int threads, i64 max_degree, i64 max_neg) {
+    // room for a block of up to 16 padding lanes after the data (the kernels' vector width is 4 or 8)
+    d = (max_degree + 16 + 15) & ~(i64)15;
+    c = d + ((max_neg + 16 + 15) & ~(i64)15);
+    const size_t bytes = 4 * (size_t)(3 * d + 2 * c);
+    blocks.assign(std::max(threads, 1), nullptr);
+    for (float*& b : blocks) {
+        b = (float*)std::aligned_alloc(64, bytes);
+        if (!b) {
+            for (float* x : blocks) std::free(x);
+            blocks.clear();
+            throw std::bad_alloc();
+        }
+    }
+}
+
+EpochScratch::~EpochScratch() {
+    for (float* b : blocks) std::free(b);
+    blocks.clear();
+}
 
 std::vector<double> alpha_schedule(int E, double alpha0, bool good) {
     std::vector<double> s(E);
@@ -119,7 +145,8 @@ double force_ratio(const float* xy, const Projection& P, i64 n, i64 R, double a,
     const i64 S = std::min<i64>(128, n);
     auto pick = [](u64 h, i64 range) { return (i64)(((unsigned __int128)h * (u64)range) >> 64); };
     auto force = [&](i32 src, i32 cand, double f[2]) {
-        const double d0 = (double)(xy[2 * src] - xy[2 * cand]), d1 = (double)(xy[2 * src + 1] - xy[2 * cand + 1]);
+        const i64 s2 = 2 * (i64)src, c2 = 2 * (i64)cand;
+        const double d0 = (double)(xy[s2] - xy[c2]), d1 = (double)(xy[s2 + 1] - xy[c2 + 1]);
         const double d2 = (double)((float)d0 * (float)d0 + (float)d1 * (float)d1);
         const double coef = 2.0 * gamma * b / ((0.001 + d2) * (a * std::pow(d2, b) + 1.0));
         const double gn = coef * std::sqrt(d2);
@@ -186,7 +213,7 @@ void reference_epoch(const EpochArgs& A, float* xy, RefState& R, double a, doubl
                 R.next_n[e] += nneg * R.eps_n[e];
             }
             const i32 j = A.idx[e];
-            const float d0 = c0 - xy[2 * j], d1 = c1 - xy[2 * j + 1];
+            const float d0 = c0 - xy[2 * (i64)j], d1 = c1 - xy[2 * (i64)j + 1];
             const float s = d0 * d0 + d1 * d1;
             if (s > 0.0f) {
                 float gc = (float)(-2.0 * a * b * std::pow((double)s, b - 1.0));
@@ -293,8 +320,15 @@ void optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
         for (i64 e = 0; e < nnz; ++e) rbuf[e] = g.w[e] / wmax;
         r = rbuf.data();
     }
-    int maxdeg = 0;
-    for (i64 i = 0; i < n; ++i) maxdeg = std::max<int>(maxdeg, (int)(g.ptr[i + 1] - g.ptr[i]));
+    i64 maxdeg = 0;
+    for (i64 i = 0; i < n; ++i) maxdeg = std::max<i64>(maxdeg, g.ptr[i + 1] - g.ptr[i]);
+    // a row's negatives in one epoch are at most this many (the kernels' buffers); far below INT_MAX, so the
+    // kernels count them in int
+    const float c_neg = (float)(p.nsr / 1.5);
+    const i64 max_neg = maxdeg * ((i64)std::ceil(2.0f * c_neg) + 2) + 16;
+    if (maxdeg > INT_MAX / 4 || max_neg > INT_MAX / 4)
+        throw std::overflow_error("eca-umap: a node's degree times negative_sample_rate is too large");
+    const int threads = std::max(p.threads, 1);
 
     const bool small = n <= SMALL;
     const i64 R = p.nsel;
@@ -321,12 +355,15 @@ void optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
     if (port) RS.upd.assign(2 * (size_t)n, 0.0f);
     else other.resize(2 * (size_t)n);
     const EpochFn kernel = port ? nullptr : epoch_kernel();
+    // the kernels' per-thread buffers, for every thread a team of this call can have (team(), api.cpp's Pin)
+    std::unique_ptr<EpochScratch> scratch;
+    if (!port) scratch.reset(new EpochScratch(std::max(threads, pinned_team), maxdeg, max_neg));
     float* cur = xy;
     float* nxt = other.data();
 
     for (int ep = 1; ep < E; ++ep) {
         const u64 es = mix64(p.seed + 0x9e3779b97f4a7c15ULL * (u64)ep);
-        if (window) project(cur, n, 2.0 * M_PI * unit01(es), P, p.threads);
+        if (window) project(cur, n, 2.0 * M_PI * unit01(es), P, threads);
         if (window && p.adapt && ep >= 10 && ep <= E / 2 && ep % 10 == 0) {
             const double fr = force_ratio(cur, P, n, Reff, p.a, p.b, p.gamma, mix64(es ^ 0xada9ULL));
             if (ratio_anchor < 0.0) {
@@ -350,7 +387,7 @@ void optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
         A.neg_range = (u32)(window ? Reff : n);
         A.salt = (u32)(es >> 32);
         A.epoch = ep;
-        A.c_neg = (float)(p.nsr / 1.5);
+        A.c_neg = c_neg;
         A.a = (float)p.a;
         A.b = (float)p.b;
         A.attr_scale = small ? 0.5f : 1.0f;
@@ -362,8 +399,10 @@ void optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
         A.b2 = b2;
         A.inv_bc1 = (float)(1.0 / (1.0 - std::pow((double)b1, ep + 1)));
         A.inv_bc2 = (float)(1.0 / (1.0 - std::pow((double)b2, ep + 1)));
-        A.max_degree = maxdeg;
-        A.threads = p.threads;
+        A.max_degree = (int)maxdeg;
+        A.max_neg = max_neg;
+        A.scratch = scratch.get();
+        A.threads = threads;
         if (port) {
             reference_epoch(A, cur, RS, p.a, p.b, p.gamma, scale, small, p.kernel == 2);
         } else {
