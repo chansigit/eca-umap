@@ -225,6 +225,115 @@ __global__ void epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
     out[i] = make_float2(nx, ny);
 }
 
+// G lanes per node, its terms packed into the lanes (ncu on a V100, 2026-12-04: epoch_warp_kernel issues each
+// round's attraction and repulsion one after the other, each on only the lanes that have one, 15 of 32 lanes active
+// on average). One loop over the row, G entries per round: the round's firing edges go to its first lanes (row
+// order, through a slot in shared memory), the next negatives to the lanes left; the negatives of the row's rounds
+// so far are counted as they come, and those still due after the row are taken G at a time. Every lane computes one
+// term per round with the same instructions for both kinds (one power, one division; the repulsion's clip by
+// selection), so a round costs one term's instructions, not two. Each term is computed as in epoch_warp_kernel;
+// the sums run in a fixed order set by the node's data and G.
+template <int G>
+__global__ void __launch_bounds__(TPB) epoch_pack_kernel(Args A, int ep, const float2* __restrict__ xy,
+                                                         float2* __restrict__ out, float4* __restrict__ mv,
+                                                         const float2* __restrict__ neg_xy,
+                                                         const i32* __restrict__ rank) {
+    __shared__ i32 slot[TPB];
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = threadIdx.x & (G - 1);
+    const int gb = threadIdx.x - lane;                            // the group's first thread in the block
+    const int wb = (threadIdx.x & 31) - lane;                     // its first lane in the warp
+    const unsigned gmask = G == 32 ? 0xffffffffu : ((1u << G) - 1u) << wb;
+    const bool valid = t / G < A.n;
+    const i64 i = valid ? t / G : A.n - 1;
+    const i64 e0 = A.ptr[i], e1 = valid ? A.ptr[i + 1] : e0;
+    const float2 p = xy[i];
+    const float4 m0 = lane == 0 ? mv[i] : make_float4(0, 0, 0, 0);
+    const i32 rk = rank && lane == 0 ? rank[i] : 0;
+    const Step S = A.steps[ep];
+    const float K = A.scale ? (float)(*A.scale) * A.k0 : A.k0;
+    const float nf = (float)ep, nf1 = (float)(ep - 1), rcn = A.c_neg;
+    const float a = A.a, b = A.b;
+    const u32 rs = row_salt(S.salt, i);
+    const u32 range = A.neg_range;
+    u32 base = 0;
+    if (rank) {
+        i64 st = (i64)__shfl_sync(0xffffffffu, rk, 0, G) - (i64)(range / 2);
+        st = st < 0 ? 0 : (st > A.n - (i64)range ? A.n - (i64)range : st);
+        base = (u32)st;
+    }
+    float fx = 0.0f, fy = 0.0f;
+    // one term: the attraction of q, or (neg) the repulsion of q; q == p (an idle lane) adds nothing
+    auto term = [&](float2 q, bool neg) {
+        const float dx = p.x - q.x, dy = p.y - q.y;
+        const float s = dx * dx + dy * dy;
+        const float ss = fmaxf(s, 1e-30f);
+        const float sb = __powf(ss, b);
+        const float den = a * sb + 1.0f;
+        const float g = __fdividef(neg ? K : A.att_k * sb, (neg ? ss + 0.001f : ss) * den);
+        const float u2 = g * (g * (ss * A.igg));
+        const float rep = u2 <= TANH_C2 ? A.gi * g * tanh_over_u(u2) : A.gcap * rsqrtf(ss);
+        float f = neg ? rep : g;
+        f = s > 0.0f ? f : 0.0f;
+        fx += f * dx;
+        fy += f * dy;
+    };
+    u32 Q = 0, qn = 0;  // negatives due so far, negatives handed out so far (the same on the group's lanes)
+    for (i64 c0 = e0; c0 < e1; c0 += G) {
+        const i64 e = c0 + lane;
+        bool fire = false;
+        int nq = 0;
+        if (e < e1) {
+            const float r = __ldg(A.r + e);
+            const int k = (int)(nf * r);
+            fire = k > (int)(nf1 * r);
+            if (fire) nq = negatives_closed(r, r * rcn, ep, k);
+        }
+        const unsigned m = (__ballot_sync(gmask, fire) >> wb) & (G == 32 ? 0xffffffffu : (1u << G) - 1u);
+        if (fire) slot[gb + __popc(m & ((1u << lane) - 1u))] = __ldg(A.idx + e);
+#pragma unroll
+        for (int o = G / 2; o; o >>= 1) nq += __shfl_xor_sync(gmask, nq, o, G);
+        Q += (u32)nq;
+        __syncwarp(gmask);
+        const int f = __popc(m);
+        const u32 qi = qn + (u32)(lane - f);
+        float2 q = p;
+        bool neg = false;
+        if (lane < f) q = xy[slot[gb + lane]];
+        else if (qi < Q) { q = neg_xy[(i32)(base + below(neg_hash(rs, qi), range))]; neg = true; }
+        __syncwarp(gmask);
+        term(q, neg);
+        const u32 left = Q - qn, room = (u32)(G - f);
+        qn += left < room ? left : room;
+    }
+    for (; qn < Q; qn += G) {
+        const u32 qi = qn + (u32)lane;
+        float2 q = p;
+        if (qi < Q) q = neg_xy[(i32)(base + below(neg_hash(rs, qi), range))];
+        term(q, true);
+    }
+#pragma unroll
+    for (int o = G / 2; o; o >>= 1) {
+        fx += __shfl_xor_sync(0xffffffffu, fx, o, G);
+        fy += __shfl_xor_sync(0xffffffffu, fy, o, G);
+    }
+    if (lane || !valid) return;
+    float4 m = m0;
+    float nx = p.x, ny = p.y;
+    if (fx != 0.0f) {
+        m.x = A.b1 * m.x + (1.0f - A.b1) * fx;
+        m.z = A.b2 * m.z + (1.0f - A.b2) * (fx * fx);
+        nx = p.x + S.alpha * (m.x * S.ibc1) / (sqrtf(m.z * S.ibc2) + 1e-4f);
+    }
+    if (fy != 0.0f) {
+        m.y = A.b1 * m.y + (1.0f - A.b1) * fy;
+        m.w = A.b2 * m.w + (1.0f - A.b2) * (fy * fy);
+        ny = p.y + S.alpha * (m.y * S.ibc1) / (sqrtf(m.w * S.ibc2) + 1e-4f);
+    }
+    mv[i] = m;
+    out[i] = make_float2(nx, ny);
+}
+
 // ---------------------------------------------------------------- hard negatives: the projection order
 __global__ void key_kernel(i64 n, const float2* xy, const Step* steps, int ep, float* key, i32* iota) {
     const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
@@ -373,8 +482,10 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     ratio_kernel<<<blocks(nnz), TPB>>>(nnz, g.w.p, d_wmax.p, d_r.p);
     // ECA_UMAP_CUDA_KERNEL=thread: one thread per node (the first version, for comparison); else G lanes per node,
     // ECA_UMAP_CUDA_LANES = 4, 8, 16 or 32 (default 32) (experiments, 2026-12-04)
+    // ECA_UMAP_CUDA_KERNEL=pack: epoch_pack_kernel (G lanes per node, terms packed into the lanes)
     const char* kv = std::getenv("ECA_UMAP_CUDA_KERNEL");
     const bool warp = !(kv && std::string(kv) == "thread");
+    const bool pack = kv && std::string(kv) == "pack";
     const char* lv = std::getenv("ECA_UMAP_CUDA_LANES");
     const int G = lv ? std::atoi(lv) : 32;
     if (G != 4 && G != 8 && G != 16 && G != 32) throw std::invalid_argument("ECA_UMAP_CUDA_LANES must be 4, 8, 16 or 32");
@@ -478,7 +589,12 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
                 force_ratio_kernel<<<1, 128>>>(n, Reff, cur, d_porder.p, d_steps.p, ep, p.a, p.b, p.gamma, d_state.p);
         }
         ep_now = ep;
-        if (warp) {
+        if (pack) {
+            if (G == 32) launch(epoch_pack_kernel<32>, 32, cur, nxt);
+            else if (G == 16) launch(epoch_pack_kernel<16>, 16, cur, nxt);
+            else if (G == 8) launch(epoch_pack_kernel<8>, 8, cur, nxt);
+            else launch(epoch_pack_kernel<4>, 4, cur, nxt);
+        } else if (warp) {
             if (G == 32) launch(epoch_warp_kernel<32>, 32, cur, nxt);
             else if (G == 16) launch(epoch_warp_kernel<16>, 16, cur, nxt);
             else if (G == 8) launch(epoch_warp_kernel<8>, 8, cur, nxt);
@@ -490,7 +606,7 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     }
     CK(cudaGetLastError());
     CK(cudaMemcpy(xy, cur, n * sizeof(float2), cudaMemcpyDeviceToHost));
-    if (vb) report(warp ? ("cuda epochs (" + std::to_string(G) + " lanes per node)").c_str() : "cuda epochs (thread per node)", t1);
+    if (vb) report(warp ? ("cuda epochs (" + std::to_string(G) + (pack ? " packed" : "") + " lanes per node)").c_str() : "cuda epochs (thread per node)", t1);
 }
 
 }  // namespace eu
