@@ -31,9 +31,9 @@ inline cudaError_t kernels_here() {
 
 // Device memory comes from one stream-ordered pool of ours (cudaMallocFromPoolAsync on the legacy stream, where
 // every kernel runs): a free returns the block to the pool without the device-wide synchronization cudaFree does,
-// and the next allocation of the same call reuses it. umap() runs 20 to 40 allocate-free pairs per level; each
-// cudaFree stopped the host until the device was idle. The entry points release the pool's memory when they
-// return (TrimPool), so nothing stays held between calls.
+// and the next allocation reuses it. umap() runs 20 to 40 allocate-free pairs per level; each cudaFree stopped the
+// host until the device was idle. The pool keeps its memory between calls (owner 2026-12-05: giving it back cost
+// 17 ms a call on 438,842 nodes), so a process holds up to its largest call's peak until it exits.
 inline cudaMemPool_t pool() {  // one per device (the current one); calls from several Python threads (no GIL) lock
     static cudaMemPool_t P[64] = {};
     static std::mutex mu;
@@ -50,25 +50,12 @@ inline cudaMemPool_t pool() {  // one per device (the current one); calls from s
         props.location.id = dev;
         cudaMemPool_t q;
         CK(cudaMemPoolCreate(&q, &props));
-        unsigned long long keep = ~0ULL;  // keep freed blocks until TrimPool
+        unsigned long long keep = ~0ULL;  // freed blocks stay in the pool for the next allocation
         CK(cudaMemPoolSetAttribute(q, cudaMemPoolAttrReleaseThreshold, &keep));
         P[dev] = q;
     }
     return P[dev];
 }
-// First local of every entry point: its destructor runs after every other local's, and gives the pool's memory back
-struct TrimPool {
-    ~TrimPool() {
-        try {
-            Clock t = clock_now();
-            cudaStreamSynchronize(0);
-            cudaMemPoolTrimTo(pool(), 0);
-            if (verbose()) report("device memory given back", t);
-        } catch (...) {  // a destructor may run during an exception: never throw from it
-        }
-    }
-};
-
 template <class T>
 struct Dev {
     T* p = nullptr;

@@ -1655,14 +1655,55 @@ which is not merged or released; run directory `$RUNS/eca-umap-20261203/gpu`.
   from the kNN table, besides `total (cuda)`:
   - giving the pool's memory back when the call returns (`TrimPool`): kidney 17-18 ms, lymph 4 ms, lung 0. A build
     that keeps the memory (as CuPy's and PyTorch's allocators do) saves exactly that and nothing else: the next
-    call's `total (cuda)` is the same, so getting the memory again costs nothing measurable. Not changed: whether
-    eca-umap may hold GPU memory between calls is the owner's decision.
+    call's `total (cuda)` is the same, so getting the memory again costs nothing measurable. Owner 2026-12-05:
+    keep it; `TrimPool` removed after h18, so a process holds up to its largest call's peak until it exits. h21 against h18,
+    whole calls from the kNN table, best of 3 in one process, two rounds (L40S, job 54858056): kidney 0.457-0.458
+    -> 0.441-0.443 s at 1200 epochs, 0.154 -> 0.137 s at 200; lymph 0.113-0.114 -> 0.106-0.108 s, 0.051-0.052 ->
+    0.045-0.047 s. Same bits; suite 38 passed, 1 skipped.
   - the Python side (checks, `_anchor`'s sample PCA): 13 ms for lymph and kidney (session node, GPU call stubbed),
     about half `_finite` over the data and half `_anchor`. Rejected: a sum instead of the blockwise `isfinite`
     (a finite sum means every value is finite). On a 438,842 x 50 float32 array (session node, best of 5): blockwise
     `isfinite` 10.5 ms, float32 sum 9.3-11.2 ms, float64 sum 17.8 ms, min and max 15.1 ms.
   - hoststeps.py's walls included reading the kNN table from its npz inside the timed call (about 30 ms for
     kidney): fixed in the script. The tables above come from dev_test.py, which reads before timing.
+- **The window sort's share** (nsys of h15, L40S, kidney, main layout at 1200 epochs): 371 ms wall, 366 ms of
+  kernels; the epoch kernel 295 ms, the two sort passes 52.7 ms (22 us each), the histogram 7.4 ms, the keys 6.7 ms;
+  the gaps between launches 0.9 us each, 5.5 ms in all, so launching an epoch as one CUDA graph could save a few ms
+  at most (not tried).
+- **Rejected: other tile shapes for the sort passes** (`EU_WTPB` threads and `EU_WIPT` nodes a thread, snapshots
+  h19 and h19a-f; h18's shape, kept, is 256 x 16, snapshot h19c). The bits do not depend on the shape (tiles hold consecutive nodes,
+  warps consecutive ranges). Kidney / kidney_x4 main layout at 1200 epochs, seconds, best of two rounds (jobs
+  54855143 L40S, 54855144 H100):
+
+  | threads x nodes | tile | L40S kidney | L40S x4 | H100 kidney | H100 x4 |
+  |---|---|---|---|---|---|
+  | 128 x 16 | 2,048 | 0.357 | 1.129 | 0.329 | 1.132 |
+  | 256 x 8 | 2,048 | 0.354 | 1.133 | 0.323 | 1.120 |
+  | 512 x 4 | 2,048 | 0.357 | 1.132 | 0.324 | 1.117 |
+  | 256 x 16 (kept) | 4,096 | 0.358 | 1.124 | 0.327 | 1.123 |
+  | 512 x 8 | 4,096 | 0.357 | 1.129 | 0.322 | 1.121 |
+  | 128 x 8 | 1,024 | 0.361 | 1.152 | 0.330 | 1.131 |
+  | 256 x 4 | 1,024 | 0.362 | 1.149 | 0.329 | 1.128 |
+
+  At most 2 % from the kept shape (H100 512 x 8 against 256 x 16 on kidney: 0.322 against 0.327 s): not worth a
+  shape per GPU.
+- **Rejected: a windowed look-back** (`EU_WLB`, snapshots h19w16 and h19w8). The reasoning was that the last tiles
+  of a pass wait through a chain of single L2 round trips (one predecessor at a time). Instead the block read the
+  words of 16 (or 8) earlier tiles at once, each digit's thread walked them in shared memory, and a word not yet
+  written was waited for alone (with 128 x 16 tiles). Same bits (the counts are integers). Slower: L40S kidney
+  0.375 / 0.371 s against 0.357, H100 0.357 / 0.346 against 0.329, kidney_x4 2-3 % slower; nsys (L40S): a pass
+  28.1 us against 21.6. So the chain was not what the passes wait on.
+- **Where the sort passes wait** (Nsight Compute source counters, h19L = h19 with `-lineinfo`, L40S, kidney, one
+  mid-run pass of each kind, warm caches): the second pass (ranks, sorted coordinates) is the longer one, 29 us
+  against 13 us in nsys (h19c). Its stall samples: 44.5 % on `sorted[pos] = xy[v]`, 11.8 % the look-back's wait,
+  10.7 % the first use of the pass's input. The first pass: 20 % the first use of the keys, 20 % the look-back's
+  wait. Both run 215 blocks with 12 % of the warps an SM can hold.
+- **Rejected: a thread's gathers before its stores in the second pass** (h20). The idea: a store to `sorted` might
+  change `xy` as far as the compiler knows, so each of a thread's 16 gathers would wait for the store before it.
+  Issuing all 16 first changed nothing: L40S kidney 0.366 against 0.364 s, H100 0.328 against 0.326 s (jobs
+  54857004, 54857006), nsys (job 54857007) the second pass 30.7 against 29.3 us. The gathers already overlapped;
+  what the pass pays for is 438,842 random reads of positions and as many scattered writes of ranks, which the
+  hard negatives need. With this, the sort passes are left as they are.
 - **Rejected: 16-bit bucket keys for the hard negatives' sort** (2 + 4 bytes an element a pass instead of 4 + 4).
   On a dev A30 slice kidney's layout took 4.205 s against 4.188 s, both twice, with the same bits; CUB's 16-bit
   path is no faster there. Not measured on a full GPU.

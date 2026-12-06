@@ -80,7 +80,8 @@ exclusive-process mode); `device="cuda"` then stops with the same reason.
 - The same layout on every GPU, bit for bit, and from run to run. It is not the CPU's layout bit for bit (the
   order of each cell's sums differs) but the same in quality. The graph differs from the CPU's in the last bits
   of a few weights (CUDA's `exp` is not glibc's); the coarsening of the initialization is exactly the CPU's.
-- Device memory comes from a pool of eca-umap's own and is given back when the call returns.
+- Device memory comes from a pool of eca-umap's own, kept for the next call: a process holds up to its largest
+  call's peak until it exits.
 - Graphs of up to 2^31 - 1 entries (larger ones raise `OverflowError`; the CPU has no such limit).
 
 ## Differences from umap-learn 0.6

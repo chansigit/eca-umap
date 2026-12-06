@@ -635,7 +635,6 @@ __global__ void ratio_kernel(i64 m, const i32* idx, const float* w, const float*
 }
 
 void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
-    TrimPool trim;
     if (g.n == 0 || g.nnz() == 0 || p.n_epochs < 2) return;
     gpu_layout_dev(upload(g), xy, p);
 }

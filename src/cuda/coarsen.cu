@@ -523,7 +523,6 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed
 
 // The same from host graphs, the result copied back (init.cpp's level() with device 1).
 Coarse gpu_coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed) {
-    TrimPool trim;
     DevCsr g;
     g.n = G.n;
     g.nnz = G.nnz();

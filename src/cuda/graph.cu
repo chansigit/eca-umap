@@ -258,7 +258,6 @@ DevCsr gpu_fuzzy_graph_up(i64 n, int k, const void* knn_idx, bool idx32, const f
 }
 
 Csr gpu_fuzzy_graph(i64 n, int k, const void* knn_idx, bool idx32, const float* knn_dist, bool fix_self) {
-    TrimPool trim;
     DevCsr d = gpu_fuzzy_graph_up(n, k, knn_idx, idx32, knn_dist, fix_self);
     Csr g;
     g.n = n;
