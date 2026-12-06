@@ -53,6 +53,19 @@ def test_fuzzy_graph_matches_umap_learn():
     assert np.array_equal(G.data, F["G_w"])
 
 
+def test_threads_do_not_change_the_graph():
+    # from 8,192 nodes on the transpose splits the columns among the threads; the union counts rows in parallel
+    from scipy.spatial import cKDTree
+
+    X, _ = blobs(20000)
+    d, i = cKDTree(X).query(X, k=15)
+    ref = eca_umap.fuzzy_graph(i, d.astype(np.float32), num_threads=1)
+    for t in (2, 3, 8):
+        G = eca_umap.fuzzy_graph(i, d.astype(np.float32), num_threads=t)
+        assert np.array_equal(G.indptr, ref.indptr) and np.array_equal(G.indices, ref.indices)
+        assert np.array_equal(G.data, ref.data)
+
+
 def test_fix_self_nn_prepends_the_cell():
     G0 = eca_umap.fuzzy_graph(F["knn_idx"], F["knn_dist"])
     G1 = eca_umap.fuzzy_graph(F["knn_idx"][:, 1:], F["knn_dist"][:, 1:], fix_self_nn=True)

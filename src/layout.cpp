@@ -77,7 +77,9 @@ struct Projection {
     std::vector<i32> base;    // per bucket: the total, then the bucket's first rank
 };
 
-void project(const float* xy, i64 n, double theta, Projection& P, int threads) {
+// order: also P.order (node at each rank), which only force_ratio and the test hook read; a random write per
+// node fewer in the other epochs
+void project(const float* xy, i64 n, double theta, Projection& P, int threads, bool order) {
     const float c = (float)std::cos(theta), s = (float)std::sin(theta);
     P.order.resize(n);
     P.rank.resize(n);
@@ -147,7 +149,7 @@ void project(const float* xy, i64 n, double theta, Projection& P, int threads) {
         for (i64 i = ch * CH; i < std::min(n, (ch + 1) * CH); ++i) {
             const i32 bk = P.bucket[i];
             const i64 r = (i64)base[bk] + off[bk]++;
-            P.order[r] = (i32)i;
+            if (order) P.order[r] = (i32)i;
             P.rank[i] = (i32)r;
             P.sorted[2 * r] = xy[2 * i];
             P.sorted[2 * r + 1] = xy[2 * i + 1];
@@ -159,7 +161,7 @@ void project(const float* xy, i64 n, double theta, Projection& P, int threads) {
 
 void projection_order(const float* xy, i64 n, double theta, int threads, i32* order) {
     Projection P;
-    project(xy, n, theta, P, threads);
+    project(xy, n, theta, P, threads, true);
     std::copy(P.order.begin(), P.order.end(), order);
 }
 
@@ -403,8 +405,9 @@ void optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
     for (int ep = 1; ep < E; ++ep) {
         poll_interrupt();  // Ctrl-C (api.cpp)
         const u64 es = mix64(p.seed + 0x9e3779b97f4a7c15ULL * (u64)ep);
-        if (window) project(cur, n, 2.0 * M_PI * unit01(es), P, threads);
-        if (window && p.adapt && ep >= 10 && ep <= E / 2 && ep % 10 == 0) {
+        const bool ratio = window && p.adapt && ep >= 10 && ep <= E / 2 && ep % 10 == 0;
+        if (window) project(cur, n, 2.0 * M_PI * unit01(es), P, threads, ratio);
+        if (ratio) {
             const double fr = force_ratio(cur, P, n, Reff, p.a, p.b, p.gamma, mix64(es ^ 0xada9ULL));
             if (ratio_anchor < 0.0) {
                 ratio_anchor = scale / fr;

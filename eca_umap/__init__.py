@@ -224,6 +224,7 @@ def umap(
     repulsion_strength = _real("repulsion_strength", repulsion_strength, True)
     init_scale = _real("init_scale", init_scale, True)
     _finite(data, "data")
+    own = graph is None  # built here: a valid CSR graph by construction
     if graph is None:
         if knn_indices is None or knn_dists is None:
             raise ValueError("give graph, or knn_indices and knn_dists")
@@ -258,12 +259,13 @@ def umap(
     if graph.shape != (n, n):
         raise ValueError(f"graph is {graph.shape}, data has {n} rows")
     # the whole structure before anything reads it: indptr from 0, non-decreasing, up to nnz; indices in [0, n)
-    graph.check_format(full_check=True)
-    if not graph.has_canonical_format:
-        graph = graph.copy()
-        graph.sum_duplicates()
+    if not own:
+        graph.check_format(full_check=True)
+        if not graph.has_canonical_format:
+            graph = graph.copy()
+            graph.sum_duplicates()
     w = np.ascontiguousarray(graph.data, dtype=np.float32)
-    if not np.isfinite(w).all() or (w < 0).any():
+    if not own and (not np.isfinite(w).all() or (w < 0).any()):
         raise ValueError("graph weights must be finite and non-negative")
     if n == 0:
         return np.empty((0, 2), dtype=np.float32)

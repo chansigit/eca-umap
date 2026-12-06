@@ -2022,6 +2022,74 @@ and the next call gives the same bits as before.
   the 16-thread layout on kidney and flat from 4 to 8 threads (not this change; measure its parts before touching
   it). Suite: 32 passed, 12 skipped (no GPU); 9 window cases against the 0.1.1 wheel: same bits.
 
+## Outside the epochs: the graph, the projection's scatter, the wrapper (2026-12-06)
+
+The owner's order after 0.1.2: the speed items that keep the bits first, epochs by convergence last (fewer epochs make
+everything outside the epochs a larger share). Run directory `prof013/`: `prof_patch.py` adds part timers to a stage
+copy (never committed): every region of the initialization per level, the main layout's `project()` parts, the
+force ratio and the kernel, the fuzzy graph's parts, and the Python wrapper's steps; `summ.py` and `comp.py` tabulate
+them. Rome (EPYC 7502), the first T CPUs of a 16-CPU job, pinned, from the kNN table, 200 epochs unless said.
+
+**Where the time goes**, 0.1.2 at 16 threads (job 54921669; seconds; in brackets one thread):
+
+| | pansci_kidney (438,842) | lymph (122,695) |
+|---|---|---|
+| wall | 2.87 (28.3) | 0.70 (7.0) |
+| main layout's epoch kernel | 1.64 (22.1) | 0.39 (5.8) |
+| fuzzy graph from the kNN table (`fuzzy_graph_csr`) | 0.36 (1.62) | 0.08 (0.42) |
+| initialization | 0.47 (3.56) | 0.17 (0.76) |
+| ... coarse levels' layouts | 0.18 (1.47) | 0.05 (0.37) |
+| ... summed weights between parts (`summed`) | 0.10 (0.70) | 0.05 (0.16) |
+| ... layout weights (`transition`) | 0.08 (0.76) | 0.02 (0.11) |
+| ... label propagation's votes | 0.05 (0.49) | 0.03 (0.09) |
+| ... hub selection (serial) | 0.025 | 0.006 |
+| main layout's `project()` (window) | 0.19 (0.80) | - |
+| ... of it the scatter | 0.14 (0.57) | - |
+| wrapper's checks, anchor PCA, conversions | 0.1 | 0.03 |
+
+At the default 1200 epochs the kernel is 80-90 % of the wall; with fewer epochs the rest grows to 40-45 %.
+
+**Kept** (same bits: the layouts of every run against the build before, lymph and kidney at 1, 4, 8, 16 threads and
+200 and 1200 epochs; the graphs at 1, 2, 3, 16 threads; the 9 window cases against the 0.1.1 wheel; suite 33 passed):
+- **The fuzzy graph's transpose by column ranges.** Each thread owns a range of columns and reads every row in order,
+  keeping that range's entries: each column is filled in row order, as by one thread. Kidney at 16 threads 0.127 ->
+  0.051 s (8 threads 0.057, 4 threads 0.079), lymph 0.019 -> 0.014 s; one thread 0.131 -> 0.168 s (the extra
+  compare per entry; 0.1 % of that run). Every thread reads the whole table, sequentially.
+- **The union's row counts in parallel** (then a serial running sum): kidney 0.060 -> 0.005 s, lymph 0.018 -> 0.001 s.
+  The graph from the kNN table: kidney 0.350 -> 0.220 s, lymph 0.080 -> 0.060 s at 16 threads (job 54923071).
+- **`P.order` written only in the epochs that estimate the force ratio** (every 10th epoch up to E/2: the only reader
+  besides the test hook). One random write per node fewer in the other epochs: the scatter at 200 epochs 0.130 ->
+  0.088 s at 16 threads, 0.196 -> 0.144 at 8, 0.569 -> 0.353 at one thread.
+- **No format checks on a graph `umap()` builds itself** (from the kNN table: valid CSR by construction): the full
+  `check_format`, the canonical-format scan and the weight scan, 0.023 s on kidney, 0.005 on lymph. A graph the caller
+  gives is still checked.
+
+Clean builds without timers (job 54924043, sh03-01n02; wall seconds, each build twice):
+
+| | 0.1.2 | now | wall minus the main layout: 0.1.2 / now |
+|---|---|---|---|
+| kidney, 16 threads, 200 epochs | 2.67, 2.98 | 2.50, 2.77 | 0.956 / 0.796 |
+| kidney, 16 threads, 1200 | 11.27, 13.44 | 12.76, 13.13 | 0.954-0.966 / 0.803-0.956 |
+| lymph, 16 threads, 200 | 0.686, 0.707 | 0.655, 0.657 | 0.300-0.321 / 0.269-0.272 |
+| lymph, 16 threads, 1200 | 2.617, 2.622 | 2.623, 2.624 | 0.287 / 0.296 |
+| kidney, 1 thread, 200 | 28.47 | 28.28 | |
+
+The main layout itself varied by 2 s between two runs of the same build on that node (kidney 1200: 10.32 and 12.47 s;
+on sh03-01n43 the day before 10.41 and 10.39), which hides the scatter's expected 0.25 s at 1200 epochs in the wall;
+the timers above measure it per part.
+
+**Rejected:**
+- **Transpose by atomic places and a per-column sort** (`g1`): kidney at 16 threads 0.126 -> 0.073 s, but lymph not
+  faster (0.019) and one thread 0.131 -> 0.336 s (job 54922439).
+- **Pinning the fuzzy graph's team** as `umap()` does (`g2`): no change (its bandwidth rows 0.0959 / 0.0957 s).
+
+**Measured, not changed** (each under 0.03 s on kidney at 16 threads): hub selection (serial `nth_element` + sort,
+0.020 s at kidney's top level); the votes (0.02-0.03 s per level; 15-36 iterations a level; the largest part 47 nodes
+at lymph's top level, 65 at kidney's, so no part dominates: why lymph's top-level `summed` is only 3 times faster at
+16 threads is not known); `transition`'s binary search for S_QP (0.061 s at kidney's top level); the zeroed
+allocation of the graph's arrays (0.024 s, serial); the int32 kNN table widened to int64 by the wrapper (part of its
+0.03 s of checks).
+
 ## Open
 
 - **Epochs by convergence per run.** The epochs a set needs do not follow its size (pbmc_T 100, ts_spleen 1200 at
@@ -2032,9 +2100,8 @@ and the next call gives the same bits as before.
 - **STLI.** Mostly gone with n1 (4.7e7 left on lymph at one thread). The rest is probably the last blocks of the
   force loop, loaded 8 at a time right after the scalar copies and the padding wrote them. p2 suggests that moving
   them away is worth about 1.4e7 STLI and costs more than it saves.
-- **The initialization at many threads.** lymph, Rome, 16 pinned threads: 0.129 s against 0.76 s at one thread (6
-  times faster; the layout 15 times). What stays serial has not been measured part by part; hub selection is one
-  piece (see "Considered but not tried").
+- **The initialization at many threads.** Measured part by part ("Outside the epochs"): no one part dominates; lymph's
+  top-level `summed` (3 times faster at 16 threads, no large part) is not understood.
 - **One slow initialization.** In job 54886430 (Rome sh03-01n43, 36 runs) one call of the change on lymph at 8
   pinned threads spent 9.15 s in the initialization (cpu 7.8 s) against 0.21 s in its other runs, all of it outside
   the coarse levels' layouts (0.22 s), i.e. in coarsening, propagation or expansion, which the change does not touch.

@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include <string>
 
+#include <omp.h>
+
 namespace eu {
 
 Csr fuzzy_graph(i64 n, int k, const i64* ki, const float* kd, bool fix_self, int threads) {
@@ -101,27 +103,46 @@ Csr fuzzy_graph(i64 n, int k, const i64* ki, const float* kd, bool fix_self, int
         throw std::invalid_argument("eca-umap: knn_indices row " + std::to_string(repeat) +
                                     " names the same neighbour twice");
 
-    // transpose (rows come out sorted because they are filled in row order)
+    // transpose: each thread owns a range of columns and reads every row in order, keeping that range's entries,
+    // so each column is filled in row order (sorted) as by one thread, whatever the threads. Every thread reads the
+    // whole table, sequentially: cheap next to the random writes it splits (PanSci kidney, 16 threads: 0.127 -> 0.051 s)
+    const int Tt = (int)std::max<i64>(1, std::min<i64>(threads, n / 4096));
     std::vector<i64> t_ptr(n + 1, 0);
-    for (i64 i = 0; i < n; ++i)
-        for (int t = 0; t < a_len[i]; ++t) ++t_ptr[a_idx[(size_t)i * K + t] + 1];
+#pragma omp parallel num_threads(Tt) if (Tt > 1)
+    {
+        const i64 me = omp_get_thread_num(), nt = omp_get_num_threads();
+        const i64 c0 = n * me / nt, c1 = n * (me + 1) / nt;
+        for (i64 i = 0; i < n; ++i)
+            for (int t = 0; t < a_len[i]; ++t) {
+                const i64 c = a_idx[(size_t)i * K + t];
+                if (c >= c0 && c < c1) ++t_ptr[c + 1];
+            }
+    }
     for (i64 i = 0; i < n; ++i) t_ptr[i + 1] += t_ptr[i];
     std::vector<i32> t_idx(t_ptr[n]);
     std::vector<float> t_w(t_ptr[n]);
     {
         std::vector<i64> pos(t_ptr.begin(), t_ptr.end() - 1);
-        for (i64 i = 0; i < n; ++i)
-            for (int t = 0; t < a_len[i]; ++t) {
-                i32 c = a_idx[(size_t)i * K + t];
-                t_idx[pos[c]] = (i32)i;
-                t_w[pos[c]++] = a_w[(size_t)i * K + t];
-            }
+#pragma omp parallel num_threads(Tt) if (Tt > 1)
+        {
+            const i64 me = omp_get_thread_num(), nt = omp_get_num_threads();
+            const i64 c0 = n * me / nt, c1 = n * (me + 1) / nt;
+            for (i64 i = 0; i < n; ++i)
+                for (int t = 0; t < a_len[i]; ++t) {
+                    const i64 c = a_idx[(size_t)i * K + t];
+                    if (c >= c0 && c < c1) {
+                        t_idx[pos[c]] = (i32)i;
+                        t_w[pos[c]++] = a_w[(size_t)i * K + t];
+                    }
+                }
+        }
     }
 
     // fuzzy union, row by row: both present -> (l + r) - l*r in float32, else the one value
     Csr g;
     g.n = n;
     g.ptr.assign(n + 1, 0);
+#pragma omp parallel for schedule(dynamic, 1024) num_threads(threads) if (threads > 1)
     for (i64 i = 0; i < n; ++i) {
         const i32* ai = &a_idx[(size_t)i * K];
         int x = 0, y = 0, c = 0, la = a_len[i];
@@ -132,8 +153,9 @@ Csr fuzzy_graph(i64 n, int k, const i64* ki, const float* kd, bool fix_self, int
             else { ++x; ++y; }
             ++c;
         }
-        g.ptr[i + 1] = g.ptr[i] + c;
+        g.ptr[i + 1] = c;
     }
+    for (i64 i = 0; i < n; ++i) g.ptr[i + 1] += g.ptr[i];
     g.idx.resize(g.ptr[n]);
     g.w.resize(g.ptr[n]);
 #pragma omp parallel for schedule(dynamic, 1024) num_threads(threads) if (threads > 1)
