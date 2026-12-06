@@ -2035,6 +2035,13 @@ and the next call gives the same bits as before.
 - **The initialization at many threads.** lymph, Rome, 16 pinned threads: 0.129 s against 0.76 s at one thread (6
   times faster; the layout 15 times). What stays serial has not been measured part by part; hub selection is one
   piece (see "Considered but not tried").
+- **One slow initialization.** In job 54886430 (Rome sh03-01n43, 36 runs) one call of the change on lymph at 8
+  pinned threads spent 9.15 s in the initialization (cpu 7.8 s) against 0.21 s in its other runs, all of it outside
+  the coarse levels' layouts (0.22 s), i.e. in coarsening, propagation or expansion, which the change does not touch.
+  Not reproduced: job 54886997 (`prof012/stalljob.sh`, sh03-01n44) ran the initialization alone 576 times (0.1.1 and
+  the change, 8 and 16 pinned threads, lymph and kidney, fresh processes): slowest call 1.33 x its median. The cpu
+  time near the wall time fits one busy thread (or kernel time, e.g. page compaction: THP defrag is `always` on
+  these nodes) rather than waiting; the next such run should record user and system time apart.
 - **Skylake-SP**: n1 gains nothing there, unlike on Zen 2 and Zen 4; not looked into.
 - **Unpinned teams** with one thread per CPU (`pin_threads=False`): initialization 2 to 36 times slower, from
   spinning threads (see "Threads and NUMA nodes"). Left as it is.
