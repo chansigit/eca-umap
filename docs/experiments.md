@@ -2140,6 +2140,19 @@ CORE_POWER.LVL0/1/2_TURBO_LICENSE, r0728, r1828, r2028):
   arithmetic per cycle to pay for the clock. This answers "might pay on Skylake-SP" (16 lanes on Zen 4, above);
   Sapphire Rapids is still not measured.
 - AVX2's licence 1 costs the 256-bit kernels about 3 % of the clock against SSE2 (2.80 against 2.91 GHz).
+- **The Zen-tuned kernels do pay, a little, so they stay** (same builds and script, jobs 54926815 on Rome sh03-01n44
+  with 16 CPUs and 54926819 on Siena sh04-17n32 with 8, best of 3, layout seconds, same bits everywhere):
+
+  | CPU | kernel | lymph, 1 | lymph, all pinned | pbmc_cross, 1 | pbmc_cross, all pinned |
+  |---|---|---|---|---|---|
+  | Rome 7502 | znver2 | **5.651** | **0.379** | **3.083** | **0.212** |
+  | Rome 7502 | avx2 | 5.832 | 0.386 | 3.132 | 0.213 |
+  | Siena 8224P | znver4 | 5.236 | **0.704** | 2.751 | **0.382** |
+  | Siena 8224P | avx512 | **5.225** | 0.716 | **2.750** | 0.384 |
+  | Siena 8224P | avx2 | 5.239 | 0.717 | 2.768 | 0.385 |
+
+  znver2 is 2-3 % faster than the generic AVX2 build on Rome at one thread (the repeats spread 0.5 %) and 2 % on lymph
+  at 16; znver4 is level with the generic builds at one thread and 1-2 % faster at 8.
 - Timing pitfall: since 0.1.1, kbench's epochs argument 0 means the initialization alone; it defaulted to 0, so a job
   without it timed no epochs (cancelled before it ran). Its default is now the library's (-1).
 
