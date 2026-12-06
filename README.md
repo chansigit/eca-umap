@@ -116,15 +116,16 @@ On the CPU, a Rome node (EPYC 7502), 16 pinned threads; seconds at 200 / 1200 ep
 | lung zoom-in | 17,756 | 0.16 / 0.43 | 0.50 / 2.13 | 1.01 / 4.93 | 1.33 / 4.77 | 4.75 / 27.2 | 3.21 / 18.1 |
 | PBMC68k cross-sample | 67,573 | 0.41 / 1.50 | 2.67 / 9.36 | 3.96 / 20.2 | 4.16 / 17.6 | 18.4 / 105 | 12.6 / 72.6 |
 | lymph node | 122,695 | 0.67 / 2.61 | 5.17 / 20.2 | 7.26 / 37.6 | 6.87 / 29.5 | 32.2 / 188 | 23.8 / 177 |
-| PanSci kidney | 438,842 | 5.34 / 25.3 | 37.3 / 72.5 | 41.6 / 217 | 21.8 / 94.0 | 147 / 684 | 126 / 748 |
+| PanSci kidney | 438,842 | 2.70 / 11.4 | 37.3 / 72.5 | 41.6 / 217 | 21.8 / 94.0 | 147 / 684 | 126 / 748 |
 
 - brisc is a Cython port of umap-learn 0.5's layout (`hogwild` above one thread); umap-learn 0.6 runs its new
   pipeline (`compatibility_layout=False`) unseeded, its parallel mode; umappp 3.3.2 from a C++ driver of ours; uwot
   0.2.5 with `fast_sgd`, from the PCA start (`init="spca"`), its fastest: its default spectral start crashes on the
   kidney (in RSpectra) and is slower elsewhere; TorchDR 0.5 with the table put in where it would search.
 - brisc, umap-learn and umappp ran on another Rome node the day before, with eca-umap 0.1.0 within 6 % of these
-  times.
-- One thread, 200 epochs on the kidney: eca-umap 29.1 s, uwot 123 s, brisc 153 s, umap-learn 0.6 303 s.
+  times. eca-umap's kidney row is 0.1.2 (its hard negatives' order ranked in parallel) on a third Rome node, where
+  0.1.1 took 5.05 / 27.0 s (0.1.0 here: 5.34 / 25.3 s); below 200,000 cells nothing changed.
+- One thread, 200 epochs on the kidney: eca-umap 28.2 s (0.1.2; 0.1.0 29.1 s), uwot 123 s, brisc 153 s, umap-learn 0.6 303 s.
 - eca-umap's default is 1200 epochs above 10,000 cells (200 leaves the kidney unfinished). The lymph node data at
   the defaults with all of a node's 8 CPUs: 4.49 s on AMD Siena (EPYC 8224P), 8.53 s on Intel Skylake-SP (Xeon
   Gold 5118). Peak memory on the lymph node data: 90 MB (1 thread) to 125 MB (16 threads) above the Python
@@ -178,6 +179,10 @@ image, its version marked with the commit (`0.1.1+g<commit>`; `eca_umap.__versio
 
 ## Changes
 
+- **0.1.2**: above `negative_selection_range` cells (200,000) the CPU layout ranks its hard negatives' order in
+  parallel; 0.1.1 did it on one thread, half of each epoch at 16 threads (PanSci kidney, 438,842 cells, 16 threads:
+  27.0 -> 11.4 s at the default 1200 epochs). Ctrl-C (any Python signal handler that raises) stops a CPU layout
+  called from the main thread, checked between epochs. Same layouts as 0.1.1, bit for bit.
 - **0.1.1**: `device="cuda"`: the graph, the initialization and the layout on an NVIDIA GPU (above). Invalid
   input is rejected with an error instead of reaching the C++ code (a malformed CSR graph,
   `num_threads` below 1, float or repeated neighbour ids in a kNN table, NaN in any row of `data`, non-finite or

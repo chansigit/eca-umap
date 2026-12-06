@@ -14,10 +14,10 @@ import scipy.sparse as sp
 
 from . import _core
 
-try:  # the distribution's version: the image wheel's carries its commit (0.1.1+g<commit>)
+try:  # the distribution's version: the image wheel's carries its commit (0.1.2+g<commit>)
     __version__ = metadata.version("eca-umap")
 except metadata.PackageNotFoundError:  # an in-place build
-    __version__ = "0.1.1"
+    __version__ = "0.1.2"
 __all__ = ["umap", "fuzzy_graph", "find_ab_params", "kernel_name", "gpu_info"]
 
 ANCHOR_SAMPLE = 16384

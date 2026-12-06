@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eca-umap"
-version = "0.1.1"
+version = "0.1.2"
 description = "UMAP layouts after umap-learn 0.6 (recursive initialization + Adam): multithreaded C++ on the CPU, CUDA on NVIDIA GPUs"
 readme = "README.md"
 requires-python = ">=3.9"
