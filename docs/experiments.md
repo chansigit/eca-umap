@@ -2180,10 +2180,15 @@ generic AVX-512 kernel gives 6 to 16 % (kidney's epochs 36.4 → 31.0 s at 8 thr
 
 ## Open
 
-- **Epochs by convergence per run.** The epochs a set needs do not follow its size (pbmc_T 100, ts_spleen 1200 at
-  about the same size), so 1200 for all is set by the slowest. A schedule with a constant-rate trunk, a check of the
-  local structure during the run and a short cool-down could stop each run when it has converged; it is a new
-  schedule and would need the sweep again. Not started.
+- **Epochs by convergence per run: not done** (owner 2026-12-06). There is no criterion a run can check as it goes
+  (the sweep's is offline: knn against 2000 epochs and the seeds' spread), and the nominal loss is no help: it is
+  never computed (the repulsion sums over all non-edges), negative sampling does not minimise it (Damrich and
+  Hamprecht, NeurIPS 2021), and it keeps falling as groups drift apart. Building one (knn of a sample every few
+  epochs, a schedule that does not depend on E) would at best bring the epochs of the 14 sets above 10,000 cells to
+  68 % of 1200, weighted by cells; in eca-rsi the layout is 126.6 s of a 527.9 s cross-sample compute at 411,827 cells
+  on 1 CPU (`runs/speed-20261205/out/g-big/big-1.folded`) and about 5 % of it on 8, so 5 to 8 % of a task at most,
+  for a new schedule, changed layouts and the sweep again. `n_epochs` stays a parameter of `umap()` for a caller
+  who wants fewer (800: knn converged on 16 of 19 sets, at most 3.1 % short of 2000 on the largest).
 
 - **STLI.** Mostly gone with n1 (4.7e7 left on lymph at one thread). The rest is probably the last blocks of the
   force loop, loaded 8 at a time right after the scalar copies and the padding wrote them. p2 suggests that moving
