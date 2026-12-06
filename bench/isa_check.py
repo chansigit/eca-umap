@@ -1,5 +1,5 @@
 """Which functions of an eca_umap._core .so use instructions beyond baseline x86-64 (SSE2)? Only the epoch kernels
-built for newer CPUs (eu::k_avx2, k_znver2, k_avx512, k_skx, k_znver4) may; anything else would crash on a CPU that
+built for newer CPUs (eu::k_avx2, k_znver2, k_avx512, k_znver4) may; anything else would crash on a CPU that
 lacks them, before or regardless of the run-time dispatch (2026-12-04, owner's question).
 python3 bench/isa_check.py eca_umap/_core*.so   (needs objdump from binutils)"""
 
@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-KERNELS = re.compile(r"eu::k_(avx2|znver2|avx512|skx|znver4)::")
+KERNELS = re.compile(r"eu::k_(avx2|znver2|avx512|znver4)::")
 # not in baseline x86-64: VEX/EVEX (mnemonics starting with v), wide or mask registers, BMI/ABM/MOVBE/POPCNT and
 # SSE3..SSE4.2 instructions
 BEYOND = re.compile(

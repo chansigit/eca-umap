@@ -65,8 +65,8 @@ Two defaults differ from umap-learn 0.6's, both set through its own options:
 
 ## CPUs
 
-The epoch kernel is compiled for AMD Zen 2 and Zen 4, Intel Skylake-SP, generic AVX-512, generic AVX2 and
-baseline x86-64; the fastest one the CPU supports is chosen at run time. `eca_umap.kernel_name()` tells which;
+The epoch kernel is compiled for AMD Zen 2 and Zen 4, generic AVX-512 (also Intel Skylake-SP's), generic AVX2
+and baseline x86-64; the fastest one the CPU supports is chosen at run time. `eca_umap.kernel_name()` tells which;
 `ECA_UMAP_ARCH=<name>` forces one. No `-ffast-math`: inputs with NaN or infinity are rejected.
 
 ## GPUs

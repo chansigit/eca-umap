@@ -1,4 +1,5 @@
-// Standalone timing of eu::umap, no Python: kbench <dir> [threads] [reps] [epochs] [seed], <dir> written by
+// Standalone timing of eu::umap, no Python: kbench <dir> [threads] [reps] [epochs] [seed] (epochs: the library's
+// default when left out, 0 = the initialization alone), <dir> written by
 // bench/dump_raw.py. Prints a checksum of the layout (equal checksums = identical layouts); ECA_UMAP_VERBOSE=1 also
 // prints the phase times; KBENCH_PIN=0 leaves the threads unpinned. Build and use: docs/experiments.md, "How we
 // measure".
@@ -24,7 +25,7 @@ std::vector<T> load(const std::string& p) {
 int main(int argc, char** argv) {
     const std::string d = argv[1];
     const int threads = argc > 2 ? std::atoi(argv[2]) : 1, reps = argc > 3 ? std::atoi(argv[3]) : 1;
-    const int epochs = argc > 4 ? std::atoi(argv[4]) : 0, seed = argc > 5 ? std::atoi(argv[5]) : 0;
+    const int epochs = argc > 4 ? std::atoi(argv[4]) : -1, seed = argc > 5 ? std::atoi(argv[5]) : 0;
     long long n, m;
     double a, b;
     FILE* f = std::fopen((d + "/meta.txt").c_str(), "r");

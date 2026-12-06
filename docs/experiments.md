@@ -30,19 +30,19 @@ flags as `setup.py`, and each kernel gets its own `-march`:
 ```bash
 mkdir -p build/kb
 C="-O3 -std=c++17 -fopenmp -fno-math-errno -fno-trapping-math -g1 -Isrc"
-for s in graph init layout api dispatch; do
-  g++ $C -march=x86-64 -mtune=generic -ffp-contract=off -c src/$s.cpp -o build/kb/$s.o
+for s in graph init layout api dispatch cuda/stub; do
+  g++ $C -march=x86-64 -mtune=generic -ffp-contract=off -c src/$s.cpp -o build/kb/$(basename $s).o
 done
 g++ $C -march=x86-64 -c bench/kbench.cpp -o build/kb/kbench.o
 for k in "sse2 -march=x86-64 -mtune=generic" "avx2 -march=x86-64-v3 -mtune=generic" "znver2 -march=znver2" \
-         "avx512 -march=x86-64-v4 -mtune=generic" "skx -march=skylake-avx512" "znver4 -march=znver4"; do
+         "avx512 -march=x86-64-v4 -mtune=generic" "znver4 -march=znver4"; do
   set -- $k; n=$1; shift
   printf '#define EU_NS k_%s\n#include "%s/src/kernel.cpp"\n' $n "$PWD" > build/kb/k_$n.cpp
   g++ $C "$@" -ffp-contract=fast -fno-loop-unroll-and-jam -c build/kb/k_$n.cpp -o build/kb/k_$n.o
 done
 g++ -fopenmp build/kb/*.o -o build/kb/kbench
 python bench/dump_raw.py lymph.npz raw/lymph                          # once per dataset (needs eca_umap built)
-ECA_UMAP_VERBOSE=1 taskset -c 3 build/kb/kbench raw/lymph 1 1         # one thread, pinned to one core
+ECA_UMAP_VERBOSE=1 taskset -c 3 build/kb/kbench raw/lymph 1 1 200     # one thread, pinned to one core, 200 epochs
 ```
 
 **Rules for a timing.**
@@ -2090,6 +2090,59 @@ at lymph's top level, 65 at kidney's, so no part dominates: why lymph's top-leve
 allocation of the graph's arrays (0.024 s, serial); the int32 kNN table widened to int64 by the wrapper (part of its
 0.03 s of checks).
 
+## Skylake-SP: which kernel (2026-12-06)
+
+The open item was that n1 (the negatives counted in the vector scan) gained nothing on Skylake-SP (lymph, one
+thread, 12.12 -> 12.39 s, job 54652615) while it gained on Zen 2 and Zen 4. Builds of 50f5eec: `sk0` as is, `sk0x`
+with the AVX2 scan off (the scalar scan and the `omp simd` count, i.e. the code before n1; `skx/noscan/`), `sk16`
+with 16-lane force blocks in the AVX-512 kernels (`-DEU_W16 -mprefer-vector-width=512`; `skx/w16/`). The kernel is
+forced by `ECA_UMAP_ARCH`. Job 54925565 (sh02-08n53, Xeon Gold 5118, 8 CPUs; `skx/skxjob.sh`), kbench, 200 epochs,
+best of 3, layout seconds:
+
+| kernel | lymph, 1 thread | lymph, 8 pinned | pbmc_cross, 1 | pbmc_cross, 8 |
+|---|---|---|---|---|
+| skx (Skylake-tuned), n1 | 9.42 | 1.427 | 4.19 | 0.638 |
+| skx without n1 | 8.57 | 1.352 | 4.51 | 0.698 |
+| avx512 (generic tuning), n1 | 8.72 | **1.296** | **4.09** | **0.634** |
+| avx2 (generic tuning), n1 | 8.75 | 1.337 | 4.35 | 0.636 |
+| avx2 without n1 | 8.86 | 1.392 | 4.64 | 0.712 |
+| sse2 | 15.38 | 2.325 | 8.15 | 1.232 |
+| avx512, 16 lanes | 11.59 | 1.829 | 5.31 | 0.921 |
+| skx, 16 lanes | 11.80 | 1.912 | 5.72 | 0.922 |
+
+Whole runs (prune, initialization, layout) on lymph: avx512 9.67 s at one thread and 1.657 s at 8, skx 10.39 and
+1.793 s. Checksums: skx, avx512 and avx2, with and without n1, give the same layout bit for bit on lymph,
+pbmc_cross and lung_zoom (16 lanes another, as their sums run in another order).
+
+Counters, lymph, one thread (`perf stat`; the clock is cycles / ref-cycles x 2.3 GHz; licence levels are
+CORE_POWER.LVL0/1/2_TURBO_LICENSE, r0728, r1828, r2028):
+
+| kernel | cycles | instructions | IPC | clock | cycles at licence 1 / 2 |
+|---|---|---|---|---|---|
+| skx | 3.03e10 | 3.69e10 | 1.22 | 2.84 GHz | 90 % / 0 |
+| skx without n1 | 2.78e10 | 4.44e10 | 1.60 | 2.80 GHz | 89 % / 0 |
+| avx2 | 2.81e10 | 3.77e10 | 1.34 | 2.80 GHz | 92 % / 0 |
+| sse2 | 4.72e10 | 7.58e10 | 1.61 | 2.91 GHz | 42 % / 0 |
+| skx, 16 lanes | 2.83e10 | 3.49e10 | 1.23 | 1.98 GHz | 4 % / 88 % |
+
+- **The Skylake-tuned build was the slow one, not n1.** It runs the same source as the generic AVX-512 build and gives
+  the same bits, but on lymph it needs 8 % more cycles than the AVX2 build with 2 % fewer instructions: GCC's
+  scheduling for `-march=skylake-avx512`, not the instruction set. With generic tuning, n1 gains on Skylake-SP as
+  elsewhere (avx2: lymph 8.86 -> 8.75 s at one thread, 1.392 -> 1.337 s at 8; pbmc_cross 4.64 -> 4.35 s and
+  0.712 -> 0.636 s). Only in the skx build does it cost on lymph (8.57 -> 9.42 s), which is what job 54652615 saw.
+  Which of the tuning's choices does it was not looked into: the generic build is the faster one anyway.
+- **Kept: Skylake-SP takes the generic AVX-512 kernel; the skx kernel is gone** (one kernel fewer in every build).
+  lymph: 9.42 -> 8.72 s at one thread (-7 %), 1.427 -> 1.296 s at 8 (-9 %); pbmc_cross -2 % and -1 %. Same bits.
+  Suite: 33 passed, 12 skipped, both with the chosen kernel (avx512 on the Gold 5118 of the session node) and with
+  `ECA_UMAP_ARCH=avx2`; `bench/isa_check.py`: only the 8 functions of the newer kernels use newer instructions.
+- **Rejected: 16 lanes (512-bit vectors).** 25 to 45 % slower: the core drops to licence 2 and runs at 1.98 instead of
+  2.8 GHz for about the same cycles. The Gold 5118 has one 512-bit FMA unit, so 512-bit vectors bring no more
+  arithmetic per cycle to pay for the clock. This answers "might pay on Skylake-SP" (16 lanes on Zen 4, above);
+  Sapphire Rapids is still not measured.
+- AVX2's licence 1 costs the 256-bit kernels about 3 % of the clock against SSE2 (2.80 against 2.91 GHz).
+- Timing pitfall: since 0.1.1, kbench's epochs argument 0 means the initialization alone; it defaulted to 0, so a job
+  without it timed no epochs (cancelled before it ran). Its default is now the library's (-1).
+
 ## Open
 
 - **Epochs by convergence per run.** The epochs a set needs do not follow its size (pbmc_T 100, ts_spleen 1200 at
@@ -2109,6 +2162,5 @@ allocation of the graph's arrays (0.024 s, serial); the int32 kNN table widened 
   the change, 8 and 16 pinned threads, lymph and kidney, fresh processes): slowest call 1.33 x its median. The cpu
   time near the wall time fits one busy thread (or kernel time, e.g. page compaction: THP defrag is `always` on
   these nodes) rather than waiting; the next such run should record user and system time apart.
-- **Skylake-SP**: n1 gains nothing there, unlike on Zen 2 and Zen 4; not looked into.
 - **Unpinned teams** with one thread per CPU (`pin_threads=False`): initialization 2 to 36 times slower, from
   spinning threads (see "Threads and NUMA nodes"). Left as it is.

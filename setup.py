@@ -22,7 +22,6 @@ KERNELS = {
     "avx2": ["-march=x86-64-v3", "-mtune=generic"],
     "znver2": ["-march=znver2"],
     "avx512": ["-march=x86-64-v4", "-mtune=generic"],
-    "skx": ["-march=skylake-avx512"],
     "znver4": ["-march=znver4"],
 }
 
