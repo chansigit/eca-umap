@@ -73,7 +73,8 @@ struct Projection {
     std::vector<float> sorted;  // coordinates in projection order
     std::vector<float> key;
     std::vector<i32> bucket;
-    std::vector<i64> counts;
+    std::vector<i32> counts;  // per chunk and bucket: the count, then the chunk's first rank inside the bucket
+    std::vector<i32> base;    // per bucket: the total, then the bucket's first rank
 };
 
 void project(const float* xy, i64 n, double theta, Projection& P, int threads) {
@@ -97,10 +98,17 @@ void project(const float* xy, i64 n, double theta, Projection& P, int threads) {
     // chunks of the counting sort; being a stable sort, its result does not depend on them
     const i64 CH = std::min<i64>(32768, std::max<i64>(4096, (n + 2 * threads - 1) / (2 * threads)));
     const i64 nch = (n + CH - 1) / CH;
-    P.counts.assign(nch * B, 0);
-#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && n > 4096)
+    // Counts and ranks are below n <= 2^31 - 1 (int32 node ids). The counters are zeroed by each chunk's own thread
+    // and ranked in parallel: a serial memset of nch x B counters and a walk across the chunks' rows for every
+    // bucket (a stride of B entries, a page per step) cost a growing share of each epoch above 200,000 nodes as the
+    // threads, so the chunks, grow (docs/experiments.md). The ranks are the same integers.
+    P.counts.resize(nch * B);
+    P.base.resize(B);
+    const bool par = threads > 1 && n > 4096;
+#pragma omp parallel for schedule(static) num_threads(threads) if (par)
     for (i64 ch = 0; ch < nch; ++ch) {
-        i64* cnt = &P.counts[ch * B];
+        i32* cnt = &P.counts[ch * B];
+        std::fill(cnt, cnt + B, 0);
         for (i64 i = ch * CH; i < std::min(n, (ch + 1) * CH); ++i) {
             i64 b = (i64)((P.key[i] - kmin) * scale);
             b = b < 0 ? 0 : (b >= B ? B - 1 : b);
@@ -108,18 +116,37 @@ void project(const float* xy, i64 n, double theta, Projection& P, int threads) {
             ++cnt[b];
         }
     }
-    i64 run = 0;
-    for (i64 b = 0; b < B; ++b)
+    // a stable sort: bucket by bucket, inside a bucket chunk by chunk. Blocks of buckets in parallel, each walking
+    // the chunks' rows over its own buckets (each chunk's offset inside the bucket, and the bucket's total)...
+    const i64 BB = 512, nbb = (B + BB - 1) / BB;
+#pragma omp parallel for schedule(static) num_threads(threads) if (par)
+    for (i64 k = 0; k < nbb; ++k) {
+        const i64 b0 = k * BB, b1 = std::min(B, b0 + BB);
+        i32* tot = P.base.data();
+        std::fill(tot + b0, tot + b1, 0);
         for (i64 ch = 0; ch < nch; ++ch) {
-            const i64 t = P.counts[ch * B + b];
-            P.counts[ch * B + b] = run;
-            run += t;
+            i32* c = &P.counts[ch * B];
+            for (i64 b = b0; b < b1; ++b) {
+                const i32 t = c[b];
+                c[b] = tot[b];
+                tot[b] += t;
+            }
         }
-#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && n > 4096)
+    }
+    // ...then the buckets' first ranks, in order
+    i32 run = 0;
+    for (i64 b = 0; b < B; ++b) {
+        const i32 t = P.base[b];
+        P.base[b] = run;
+        run += t;
+    }
+#pragma omp parallel for schedule(static) num_threads(threads) if (par)
     for (i64 ch = 0; ch < nch; ++ch) {
-        i64* off = &P.counts[ch * B];
+        i32* off = &P.counts[ch * B];
+        const i32* base = P.base.data();
         for (i64 i = ch * CH; i < std::min(n, (ch + 1) * CH); ++i) {
-            const i64 r = off[P.bucket[i]]++;
+            const i32 bk = P.bucket[i];
+            const i64 r = (i64)base[bk] + off[bk]++;
             P.order[r] = (i32)i;
             P.rank[i] = (i32)r;
             P.sorted[2 * r] = xy[2 * i];
@@ -127,6 +154,16 @@ void project(const float* xy, i64 n, double theta, Projection& P, int threads) {
         }
     }
 }
+
+}  // namespace
+
+void projection_order(const float* xy, i64 n, double theta, int threads, i32* order) {
+    Projection P;
+    project(xy, n, theta, P, threads);
+    std::copy(P.order.begin(), P.order.end(), order);
+}
+
+namespace {
 
 double quantile(std::vector<double> v, double q) {
     const size_t n = v.size();
@@ -313,6 +350,7 @@ void optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
     const int E = p.n_epochs;
     if (n == 0 || nnz == 0 || E < 2) return;  // epoch 0 never fires an edge
     if (p.device == 1) return gpu_optimize_layout(g, xy, p);
+    if (n > INT32_MAX) throw std::overflow_error("eca-umap: at most 2^31 - 1 nodes");  // int32 ids and ranks
     const float wmax = *std::max_element(g.w.begin(), g.w.end());
     std::vector<float> rbuf;
     const float* r = g.w.data();
@@ -363,6 +401,7 @@ void optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
     float* nxt = other.data();
 
     for (int ep = 1; ep < E; ++ep) {
+        poll_interrupt();  // Ctrl-C (api.cpp)
         const u64 es = mix64(p.seed + 0x9e3779b97f4a7c15ULL * (u64)ep);
         if (window) project(cur, n, 2.0 * M_PI * unit01(es), P, threads);
         if (window && p.adapt && ep >= 10 && ep <= E / 2 && ep % 10 == 0) {

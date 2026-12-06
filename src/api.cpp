@@ -23,6 +23,12 @@ namespace eu {
 
 namespace {
 
+#if defined(__linux__)
+// While Pin holds the team pinned: the calling thread's own CPU set and its one CPU (poll_interrupt)
+thread_local const cpu_set_t* caller_set = nullptr;
+thread_local cpu_set_t caller_cpu;
+#endif
+
 // When the team has one thread per CPU of the caller's CPU set (a pool task, cellgraph's threads()), thread t runs
 // only on the t-th of those CPUs for the duration of the call, and every thread gets the caller's set back at the
 // end. The set itself is never widened or narrowed. Unpinned threads that spin at the barriers get stacked on one
@@ -37,7 +43,8 @@ class Pin {
 
 public:
     explicit Pin(int threads) {
-        if (threads < 2 || omp_in_parallel() || sched_getaffinity(0, sizeof set_, &set_) != 0) return;
+        // caller_set: a call from a signal handler while this thread's team is pinned keeps that pinning
+        if (threads < 2 || omp_in_parallel() || caller_set || sched_getaffinity(0, sizeof set_, &set_) != 0) return;
         if (CPU_COUNT(&set_) != threads) return;  // set_: the calling thread's set
         std::vector<int> cpus;
         for (int c = 0; c < CPU_SETSIZE; ++c)
@@ -54,10 +61,16 @@ public:
 #pragma omp master
             full = omp_get_num_threads() == threads;
         }
-        if (full) T_ = pinned_team = threads;
+        if (full) {
+            T_ = pinned_team = threads;
+            caller_set = &set_;
+            CPU_ZERO(&caller_cpu);
+            CPU_SET(cpus[0], &caller_cpu);  // the caller is the team's thread 0
+        }
     }
     ~Pin() {
         if (T_ == 0) return;
+        caller_set = nullptr;
 #pragma omp parallel num_threads(T_)
         pthread_setaffinity_np(pthread_self(), sizeof set_, &set_);
         pinned_team = 0;
@@ -70,9 +83,40 @@ public:
     Pin& operator=(const Pin&) = delete;
 };
 
+// p.check as the calling thread's interrupt_check for the call (the previous one back at the end, even on a throw)
+class CheckScope {
+    int (*prev_)();
+
+public:
+    explicit CheckScope(int (*f)()) : prev_(interrupt_check) { interrupt_check = f; }
+    ~CheckScope() { interrupt_check = prev_; }
+    CheckScope(const CheckScope&) = delete;
+    CheckScope& operator=(const CheckScope&) = delete;
+};
+
 }  // namespace
 
 thread_local int pinned_team = 0;
+thread_local int (*interrupt_check)() = nullptr;
+
+void poll_interrupt() {
+    static thread_local double next = 0.0;
+    if (!interrupt_check) return;
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now < next) return;
+    next = now + 0.2;
+    // the check runs Python code on this thread (signal handlers, the garbage collector): with the caller's own
+    // CPUs, not the one CPU of a pinned team, which a thread or process it starts would inherit for its lifetime
+#if defined(__linux__)
+    const cpu_set_t* own = caller_set;
+    if (own) pthread_setaffinity_np(pthread_self(), sizeof *own, own);
+    const int stop = interrupt_check();
+    if (own) pthread_setaffinity_np(pthread_self(), sizeof caller_cpu, &caller_cpu);
+#else
+    const int stop = interrupt_check();
+#endif
+    if (stop) throw Interrupted();
+}
 
 bool verbose() {
     static const bool v = [] {
@@ -96,6 +140,7 @@ void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* an
           const UmapParams& p, float* out) {
     if (p.threads < 1) throw std::invalid_argument("eca-umap: threads must be at least 1");
     const Pin pin(p.pin ? p.threads : 1);
+    const CheckScope check(p.check);
     const bool vb = verbose();
     Clock t0 = clock_now();
     const int E_default = default_epochs(n);  // where knn converged on 19 datasets

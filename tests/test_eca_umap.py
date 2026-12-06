@@ -2,9 +2,12 @@
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
+import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -111,6 +114,70 @@ def test_threads_do_not_change_the_layout():
     ys = [eca_umap.umap(X, graph=G, seed=4, num_threads=t) for t in (1, 2, 3, 8)]
     assert all(np.array_equal(ys[0], y) for y in ys[1:])
     assert not np.array_equal(ys[0], eca_umap.umap(X, graph=G, seed=5, num_threads=2))
+
+
+def test_threads_do_not_change_the_hard_negatives():
+    # the projection order of the hard negatives (nsel below n) is sorted in parallel from 4,097 nodes on
+    X, _ = blobs(6000)
+    G = graph_of(X)
+    ys = [eca_umap.umap(X, graph=G, seed=4, n_epochs=60, negative_selection_range=1000, num_threads=t)
+          for t in (1, 2, 3, 8)]
+    assert all(np.array_equal(ys[0], y) for y in ys[1:])
+
+
+@pytest.mark.parametrize("n", [5000, 40_000, 200_003])
+def test_hard_negative_order_is_a_stable_bucket_sort(n):
+    # the window's projection order: nodes by bucket, inside a bucket by id, at every thread count (so every
+    # chunking of the counting sort); repeated points included
+    rng = np.random.default_rng(n)
+    xy = rng.normal(size=(n, 2)).astype(np.float32)
+    xy[::7] = xy[0]
+    theta = 2.0
+    c, s = np.float32(np.cos(theta)), np.float32(np.sin(theta))
+    key = xy[:, 0] * c + xy[:, 1] * s
+    B = min(16384, max(16, n // 8))
+    kmin, kmax = key.min(), key.max()
+    bucket = np.clip(((key - kmin) * (np.float32(B) / (kmax - kmin))).astype(np.int64), 0, B - 1)
+    want = np.argsort(bucket, kind="stable")
+    for t in (1, 2, 3, 8):
+        assert np.array_equal(_core._projection_order(xy, theta, t), want)
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs signal.setitimer")
+def test_a_signal_handler_ends_the_layout():
+    # Python's signal handlers run between the CPU's epochs (main thread): Ctrl-C's KeyboardInterrupt, here a
+    # handler's own exception; without the check the layout would run for minutes. A pinned team (one thread per
+    # CPU) gives the handler the caller's own CPUs and all of them back after the throw; the next call is as before.
+    class Stop(Exception):
+        pass
+
+    cpus = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+    seen = []
+
+    def stop(*_):
+        if cpus is not None:
+            seen.append(os.sched_getaffinity(0))
+        raise Stop
+
+    X, _ = blobs(3000)
+    G = graph_of(X)
+    eca_umap.find_ab_params(1.0, 0.1)  # its first call imports scipy.optimize: the alarm must land in the layout
+    T = len(cpus) if cpus and len(cpus) >= 2 else 2
+    old = signal.signal(signal.SIGALRM, stop)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.3)
+        t = time.perf_counter()
+        with pytest.raises(Stop) as e:
+            eca_umap.umap(X, graph=G, n_epochs=300_000, num_threads=T)
+        assert time.perf_counter() - t < 5
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    assert any(f.filename.endswith("_core.pyx") for f in traceback.extract_tb(e.value.__traceback__))
+    if cpus is not None:
+        assert seen == [cpus] and os.sched_getaffinity(0) == cpus
+    assert np.array_equal(eca_umap.umap(X, graph=G, seed=4, num_threads=2),
+                          eca_umap.umap(X, graph=G, seed=4, num_threads=1))
 
 
 @pytest.mark.skipif(

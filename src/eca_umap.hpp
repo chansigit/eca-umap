@@ -133,6 +133,8 @@ Clock clock_now();
 void report(const char* what, const Clock& since);
 
 void optimize_layout(const Csr& g, float* xy, const LayoutParams& p);
+// The hard negatives' order of the nodes xy (n x 2) projected at angle theta: a stable sort by bucket (test hook)
+void projection_order(const float* xy, i64 n, double theta, int threads, i32* order);
 
 // The same optimization on the GPU (src/cuda/layout.cu; a build without CUDA throws). gpu_available: whether
 // the current device runs this build's kernels; info: its name, or why not.
@@ -219,7 +221,16 @@ struct UmapParams {
     int kernel = 0;
     bool pin = true;  // pin the threads one per CPU of the caller's CPU set for the call (api.cpp, Pin)
     int device = 0;   // 0: the CPU; 1: the CUDA GPU
+    int (*check)() = nullptr;  // asked between epochs on the CPU (poll_interrupt); nonzero ends the call
 };
+// Ctrl-C: during umap() the calling thread's p.check, asked by poll_interrupt between the CPU's epochs at most every
+// 0.2 s, outside parallel regions. Nonzero throws Interrupted; the Python wrapper's check (Python's signal handlers,
+// main thread only) has then set the Python exception, which Cython keeps over the C++ one.
+struct Interrupted : std::exception {
+    const char* what() const noexcept override { return "eca-umap: interrupted"; }
+};
+extern thread_local int (*interrupt_check)();
+void poll_interrupt();
 // The layout of a symmetric fuzzy graph given as CSR (rows sorted, no duplicates). Writes n x 2 float32 to out;
 // nodes without any edge get NaN, as umap-learn's UMAP class does.
 void umap(i64 n, const i64* ptr, const i32* idx, const float* w, const float* anchor, const i64* sample, i64 m,

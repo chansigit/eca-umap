@@ -7,7 +7,19 @@ from libcpp cimport bool as cbool
 from libcpp.string cimport string
 from libcpp.vector cimport vector
 
+import threading
+
 import numpy as np
+
+cdef extern from "Python.h":
+    int check_signals "PyErr_CheckSignals"() noexcept  # Python's signal handlers; -1 with their exception set
+
+
+cdef int _signals() noexcept nogil:
+    """The C++ core's interrupt check (UmapParams.check): Python's signal handlers run, and when one raises
+    (Ctrl-C: KeyboardInterrupt) its exception stays set and the C++ call ends; Cython keeps that exception."""
+    with gil:
+        return check_signals() != 0
 
 ctypedef fused index_t:  # kNN indices: int32 or int64 on the CUDA device, int64 on the CPU
     int32_t
@@ -46,6 +58,7 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
         uint64_t seed
         int threads, kernel, device
         bint pin
+        int (*check)() noexcept nogil
 
     cdef cppclass Coarse:
         vector[int32_t] labels
@@ -62,6 +75,7 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
     void umap(int64_t n, const int64_t* ptr, const int32_t* idx, const float* w, const float* anchor,
               const int64_t* sample, int64_t m, const UmapParams& p, float* out) except +
     void optimize_layout(const Csr& g, float* xy, const LayoutParams& p) except +
+    void projection_order(const float* xy, int64_t n, double theta, int threads, int32_t* order) except +
     vector[float] recursive_init(const Csr& g, const float* anchor, const vector[int64_t]& sample,
                                  const InitParams& p) except +
     Coarse coarsen(const Csr& G, const CsrD* L, int64_t parts, uint64_t seed, int threads) except +
@@ -143,6 +157,8 @@ def layout(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, c
     p.a = a; p.b = b; p.gamma = gamma; p.alpha0 = alpha0; p.n_epochs = n_epochs; p.nsr = nsr; p.nsel = nsel
     p.init_scale = init_scale
     p.seed = seed; p.threads = threads; p.kernel = kernel; p.pin = pin; p.device = device
+    if threading.current_thread() is threading.main_thread():  # only there do Python's signal handlers run
+        p.check = _signals
     out = np.empty((n, 2), dtype=np.float32)
     cdef float[:, ::1] o = out
     cdef const int64_t[::1] s
@@ -186,6 +202,17 @@ def layout_knn(const index_t[:, ::1] knn_idx, const float[:, ::1] knn_dist, bint
         gpu_umap_knn(n, k, <const void*>&knn_idx[0, 0], index_t is int32_t, &knn_dist[0, 0], fix_self, &anchor[0, 0],
                      sp, m, p, &o[0, 0])
     return out
+
+
+def _projection_order(const float[:, ::1] xy, double theta, int threads):
+    """The hard negatives' order of the nodes xy (n x 2) at projection angle theta (test hook)."""
+    cdef int64_t n = xy.shape[0]
+    order = np.empty(n, dtype=np.int32)
+    cdef int32_t[::1] o = order
+    if n:
+        with nogil:
+            projection_order(&xy[0, 0], n, theta, threads, &o[0])
+    return order
 
 
 def _optimize(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, float[:, ::1] xy, double a,

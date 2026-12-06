@@ -1931,6 +1931,97 @@ warm-ups (`vs/tdrjob.sh`):
 - kidney_x4 is synthetic: pansci_kidney's cells and three copies jittered by a quarter of each cell's
   nearest-neighbour distance, its kNN table by brisc (63 s; `big/upsample.py`).
 
+### What their code does that we could take (2026-12-06)
+
+Owner: "learn from what others do well, whether they are faster than us or not". Six readers, one per code base,
+read as text only (nothing of theirs built or run): uwot 0.2.5, cuML 25.12 with NVIDIA's out-of-core paper (MLSys
+2026), TorchDR 0.5, umappp 3.3.2, umap-learn 0.6 with brisc, ibUMAP 0.2.0 (arXiv 2610.01445). 47 techniques; each
+checked against this code and this file, merged to 7 candidates, the top 5 checked by a skeptic each.
+
+- **Taken: the hard negatives' order ranked in parallel** (below, 0.1.2). Not from their code: the readers found
+  that above 200,000 cells the CPU scaled 6x at 16 threads against 10x on lymph, and the skeptic traced it to the
+  per-epoch serial part of `project()`. Huge pages and page placement (brisc's madvise) were refuted for us.
+- **Taken: Ctrl-C between epochs** (brisc checks signals every epoch, uwot has an epoch callback).
+- **Not needed: disconnected components.** umap-learn 0.6, and so eca-umap, give a coarse node that no label reaches
+  a random part. A small component can then start inside an unrelated cluster (uwot and brisc start such graphs from
+  PCA instead). On the 19 sweep sets only ts_heart (a 91-cell component) and parse_brain_f (109 cells) are small
+  enough to lose their part; in all their saved layouts (start 0.15 and 1, three seeds, 1200 epochs) the component is
+  one island of its own, 4.5-8 away from any other cell against island cutoffs of 0.33-0.84. Only its neighbour
+  changes with the seed, which the graph does not decide anyway.
+- **Not worth it:** a caller's start (`init=`) and transform (no eca-rsi use; a warm start carries the previous
+  round's artefacts on, and saves at most the initialization, 5 % on lymph); a frozen table of a and b (scanpy has
+  already imported scipy.optimize in eca-rsi; the values are the same bits across SciPy 1.16 and 1.18); accepting
+  round-off negative distances (0.1.1 rejects them on purpose; eca-rsi passes a graph); a stream per host thread on
+  the GPU (only for many small concurrent calls, none in eca-rsi).
+- **Already done, or done better here:** fast powers (uwot's approx_pow; ours one log2 for both forces), per-node
+  random streams and deterministic parallel schemes (uwot's batch mode, umappp's conflict-checking dispatcher, which
+  scales 1.3-1.65x at 16 threads; ours hashes and a snapshot), per-edge schedule counters (cuML, TorchDR, umappp,
+  brisc; ours closed form), the attraction once per edge with pre-rounded atomics (cuML; a kernel bound by latency
+  would gain nothing, "Considered but not tried"), Newton or float32 bandwidth searches (would break scanpy's graph
+  bits, which Leiden needs; the whole graph takes 0.08 s on lymph).
+- **ibUMAP's FFT field** cannot express the hard-negative window (its expectation depends on the projection rank, not
+  on distance alone), needs a cap of the force coefficient for its accuracy, and changes bits with FFTW's thread
+  count. On the GPU their field alone is 0.9 ms per epoch at 1.14M cells (A5000), where our whole epoch is 0.94 ms at
+  1.76M (L40S).
+- Why the others are slower, from their code: cuML launches a thread per edge every epoch although about 30 % fire,
+  and keeps three floats per edge; TorchDR launches a dozen kernels per epoch over all edges and masks the ones that
+  do not fire, and its `torch.compile` never settles (above); umappp's parallel mode is one thread drawing every
+  random number.
+
+## 0.1.2: the hard negatives' order ranked in parallel, Ctrl-C (2026-12-06)
+
+**Ranking.** Above `negative_selection_range` nodes every epoch sorts the nodes by a random projection (`project()`,
+a stable counting sort of B = 16,384 buckets in chunks of the nodes). 0.1.1 zeroed the nch x B counters (nch = 2 x
+threads chunks, 4 MB at 16 threads) and turned them into ranks on the main thread alone, bucket by bucket across the
+chunks: 524,288 steps 128 KB apart at 16 threads, each a new page. Now each chunk zeroes its own counters while
+counting, blocks of 512 buckets are ranked in parallel (each walking the chunks' rows over its own buckets), the
+16,384 bucket totals are summed in order, and the scatter adds the two. The counters are int32 (2 MB). The ranks are
+the same integers, so the layouts are the same bits.
+
+Rome (EPYC 7502, sh03-01n43, job 54886430, `prof012/`), pinned, from the kNN table, best of two (one at 1 thread);
+the ranking = the timed serial part of 0.1.1, the parallel ranking of the change:
+
+| pansci_kidney (438,842) | 0.1.1 | its ranking | change | its ranking |
+|---|---|---|---|---|
+| 1 thread, 200 epochs | 29.37 s | 0.51 s | 28.20 s | 0.011 s |
+| 4 threads, 200 | 8.41 | 0.51 | 7.68 | 0.004 |
+| 8 threads, 200 | 5.23 | 0.75 | 4.44 | 0.009 |
+| 16 threads, 200 | 5.05 | 2.27 | 2.70 | 0.017 |
+| 16 threads, 1200 (the default) | 27.00 | 13.47 | 11.37 | 0.105 |
+
+- At 16 threads and 1200 epochs 0.1.1 spent 11.2 ms of each 21.7 ms epoch ranking; the whole `project()` went from
+  14.85 to 1.06 s, the epoch kernel from 11.12 to 9.30 s (not analysed; it no longer shares the caches with the
+  ranking's 4 MB walk). 16 threads are now 10.4 times one thread at 200 epochs, against 5.8.
+- lymph (122,695; no window in the main layout) unchanged: 0.68 / 0.70 s at 200 epochs, 2.64 / 2.63 s at 1200.
+- Same bits as 0.1.1: the 10 layouts of the job (both sets, 1-16 threads, 200 and 1200 epochs), and locally 9 more
+  with the window on 6,000 nodes (nsel 500, 700, 3,000; 1, 4, 8 threads; graph and kNN input) against the 0.1.1 wheel.
+- The readers' and skeptic's estimate before measuring was 1-6 ms per epoch; it was 11.
+
+**Ctrl-C.** `umap()` on the CPU asks Python's signal handlers between epochs (main layout and every coarse level),
+at most every 0.2 s, when called from Python's main thread: the C++ core gets a check from the Cython wrapper that
+takes the GIL and calls `PyErr_CheckSignals`; when a handler raises (Ctrl-C: KeyboardInterrupt) the call unwinds and
+Cython keeps the handler's exception over the C++ one (`__Pyx_CppExn2PyErr` lets a set Python error pass). Before, a
+kidney layout at one thread (minutes) could not be interrupted. Other threads never take the GIL for it. Not on the
+GPU (its calls take seconds at most). Tests: a SIGALRM handler's exception ends a 300,000-epoch layout within 5 s
+and the next call gives the same bits as before.
+
+**Review** (three readers, a skeptic per finding). Two findings held and are fixed:
+- While the team is pinned the caller runs on one CPU, and the check now runs Python code there (signal handlers,
+  the garbage collector); a thread or process a handler starts would inherit that one CPU for life. The check now
+  runs with the caller's own CPU set and the caller is pinned again after it; a call made from a handler during the
+  check keeps the outer pinning (`Pin` does not pin while `caller_set` is held).
+- The signal test could pass without reaching the check: the 0.3 s alarm could land in the first `find_ab_params`
+  call, which imports scipy.optimize (0.4 s cold). The test now calls it before arming, asserts that the exception
+  came through `_core.pyx`, and runs with one thread per CPU (pinned) and asserts that the handler saw, and the
+  caller got back, the whole CPU set.
+- And: the thread test at 6,000 nodes never changed the chunking (CH stays 4,096 up to 8,192 x threads nodes), so
+  `_core._projection_order` (a test hook) is now compared with numpy's stable argsort of the buckets at 5,000,
+  40,000 and 200,003 nodes and 1, 2, 3, 8 threads (2 to 17 chunks); `optimize_layout` rejects more than 2^31 - 1
+  nodes, which the int32 counters assume. Not changed: the GIL taken every 0.2 s on the main thread (a thread
+  holding it delays the epoch by at most a switch interval), and the scatter of `project()`, still about 10 % of
+  the 16-thread layout on kidney and flat from 4 to 8 threads (not this change; measure its parts before touching
+  it). Suite: 32 passed, 12 skipped (no GPU); 9 window cases against the 0.1.1 wheel: same bits.
+
 ## Open
 
 - **Epochs by convergence per run.** The epochs a set needs do not follow its size (pbmc_T 100, ts_spleen 1200 at
