@@ -1914,10 +1914,20 @@ warm-ups (`vs/tdrjob.sh`):
 - TorchDR's layouts are of the same quality as cuML's and eca-umap's at 1200 epochs (15-neighbour preservation
   0.173 / 0.036 / 0.051 / 0.021 on the four sets with references, cuML 0.172 / 0.035 / 0.052 / 0.021, eca-umap 0.162
   / 0.033 / 0.049 / 0.020; purity alike; the centre correlation lower than eca-umap's on all four).
-- The run asked for `compile=True` as well, but it fell back to eager: the science image has no C compiler, which
-  triton needs, and each `fit_transform` makes a new optimizer, which dynamo guards on, so it recompiled at every
-  fit until its limit of 8. In python:3.12-trixie (gcc 14) with the limit raised (job 54878290) it compiled, but
-  had not finished lung_zoom after 30 minutes and was cancelled.
+- **TorchDR's `compile=True`** (owner: compile it, and time it compiled) never reaches compiled steady state, so its
+  eager times above are its best:
+  - In the science image it fell back to eager at once (no C compiler, which triton needs).
+  - In python:3.12-trixie (gcc 14, `vs/tdrjob2.sh`, job 54878290) it compiled, but had not finished lung_zoom after
+    30 minutes and was cancelled.
+  - Why (job 54882028, `vs/tdr_diag.py`, `TORCH_LOGS=recompiles`, lung_zoom, 30 iterations per fit, one object): the
+    repulsive step resumes after a graph break (`Tensor.item()` in `pack_to_rowwise`) on a tensor whose length is
+    the number of negatives drawn that iteration, which changes every iteration, so dynamo recompiles that frame for
+    almost every iteration (116 times in 4 fits; marking the size dynamic does not happen for a resumed frame's stack
+    tensor). Each fit also makes a new optimizer, which the training step guards on. The first fit took 67 s, 54 s
+    of them compiling; later ones 5.1-5.6 s, 4.9-5.4 s compiling; the rest, 0.19 s for 30 iterations, is slower per
+    iteration than eager (0.25 s for 200).
+  - At torch's default limit of 8 recompiles per frame it gives up after them and runs eager, which is what a user
+    gets.
 - kidney_x4 is synthetic: pansci_kidney's cells and three copies jittered by a quarter of each cell's
   nearest-neighbour distance, its kNN table by brisc (63 s; `big/upsample.py`).
 
