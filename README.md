@@ -14,7 +14,7 @@ pip install eca-umap
 ```
 
 PyPI has wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.04 and later), CPython 3.9 to
-3.13; the GitHub releases carry the same wheels. Other x86-64 Linux systems can build from source (below); other
+3.13, with the GPU path (below); the GitHub releases carry the same wheels. Other x86-64 Linux systems can build from source (below); other
 CPUs and systems are not supported.
 
 ## Use
@@ -105,34 +105,47 @@ The rest is implementation:
 
 ## Speed
 
-Rome (EPYC 7502), same graph, `min_dist` 0.5, timed from Python, one process per run, pinned threads.
-eca-umap at its defaults (1200 epochs on these three); umap-learn 0.6 and brisc (a Cython port of umap-learn
-0.5's layout) at their own 200 epochs, from an earlier job on the same kind of node:
+Against every other UMAP we could run, on the same kNN table (15 neighbours), `min_dist` 0.5 and the same number of
+epochs, each tool at its own default start and in its own parallel mode, the call from the table to the layout
+timed after a warm-up, one process per run. Finding the neighbours is not included (eca-umap does not do it).
 
-| data | cells | eca-umap, 1 / 16 threads | umap-learn 0.6, 1 / 16 threads | brisc, 1 thread |
+On the CPU, a Rome node (EPYC 7502), 16 pinned threads; seconds at 200 / 1200 epochs:
+
+| data | cells | eca-umap | brisc | umap-learn 0.6 | uwot | umappp | TorchDR |
+|---|---|---|---|---|---|---|---|
+| lung zoom-in | 17,756 | 0.16 / 0.43 | 0.50 / 2.13 | 1.01 / 4.93 | 1.33 / 4.77 | 4.75 / 27.2 | 3.21 / 18.1 |
+| PBMC68k cross-sample | 67,573 | 0.41 / 1.50 | 2.67 / 9.36 | 3.96 / 20.2 | 4.16 / 17.6 | 18.4 / 105 | 12.6 / 72.6 |
+| lymph node | 122,695 | 0.67 / 2.61 | 5.17 / 20.2 | 7.26 / 37.6 | 6.87 / 29.5 | 32.2 / 188 | 23.8 / 177 |
+| PanSci kidney | 438,842 | 5.34 / 25.3 | 37.3 / 72.5 | 41.6 / 217 | 21.8 / 94.0 | 147 / 684 | 126 / 748 |
+
+- brisc is a Cython port of umap-learn 0.5's layout (`hogwild` above one thread); umap-learn 0.6 runs its new
+  pipeline (`compatibility_layout=False`) unseeded, its parallel mode; umappp 3.3.2 from a C++ driver of ours; uwot
+  0.2.5 with `fast_sgd`, from the PCA start (`init="spca"`), its fastest: its default spectral start crashes on the
+  kidney (in RSpectra) and is slower elsewhere; TorchDR 0.5 with the table put in where it would search.
+- brisc, umap-learn and umappp ran on another Rome node the day before, with eca-umap 0.1.0 within 6 % of these
+  times.
+- One thread, 200 epochs on the kidney: eca-umap 29.1 s, uwot 123 s, brisc 153 s, umap-learn 0.6 303 s.
+- eca-umap's default is 1200 epochs above 10,000 cells (200 leaves the kidney unfinished). The lymph node data at
+  the defaults with all of a node's 8 CPUs: 4.49 s on AMD Siena (EPYC 8224P), 8.53 s on Intel Skylake-SP (Xeon
+  Gold 5118). Peak memory on the lymph node data: 90 MB (1 thread) to 125 MB (16 threads) above the Python
+  process, against 370 MB for umap-learn.
+
+On a GPU (`device="cuda"`), one L40S node for all three, best of 3; cuML's UMAP (RAPIDS 25.12) from its spectral
+start, TorchDR as above; seconds at 200 / 1200 epochs:
+
+| data | cells | eca-umap | cuML 25.12 | TorchDR |
 |---|---|---|---|---|
-| lung zoom-in | 17,756 | 4.90 s / 0.45 s | 8.39 s / 1.01 s | 5.03 s |
-| PBMC68k cross-sample | 67,573 | 19.9 s / 1.49 s | 40.3 s / 3.98 s | 20.5 s |
-| lymph node | 122,695 | 36.9 s / 2.63 s | 73.6 s / 7.10 s | 37.5 s |
+| lung zoom-in | 17,756 | 0.017 / 0.030 | 0.067 / 0.080 | 0.25 / 1.28 |
+| PBMC68k cross-sample | 67,573 | 0.034 / 0.076 | 0.124 / 0.279 | 0.41 / 1.82 |
+| lymph node | 122,695 | 0.044 / 0.105 | 0.242 / 0.372 | 0.68 / 3.01 |
+| PanSci kidney | 438,842 | 0.135 / 0.443 | 2.09 / 2.48 | 3.17 / 14.6 |
+| kidney, 4 times (synthetic) | 1,755,368 | 0.53 / 1.47 | 12.3 / 13.3 | 12.4 / 55.5 |
 
-The time grows with the epochs: with `n_epochs=200`, eca-umap takes 6.88 s / 0.62 s on the lymph node data
-(commit 48c1ccd). The lymph node data with all of a node's 8 CPUs: 4.49 s on AMD Siena (EPYC 8224P), 8.53 s on
-Intel Skylake-SP (Xeon Gold 5118). Peak memory on the lymph node data: 90 MB (1 thread) to 125 MB (16 threads)
-above the Python process, against 370 MB for umap-learn.
-
-On a GPU (`device="cuda"`), from the same kNN tables, against cuML's UMAP (RAPIDS 25.12 and 26.10, its spectral
-start), each the whole call from the table (graph, start, layout), best of 3, the same L40S node; seconds at 200 /
-1200 epochs:
-
-| data | cells | eca-umap | cuML 25.12 | cuML 26.10 |
-|---|---|---|---|---|
-| lung zoom-in | 17,756 | 0.019 / 0.031 | 0.054 / 0.100 | 0.079 / 0.291 |
-| PBMC68k cross-sample | 67,573 | 0.037 / 0.078 | 0.153 / 0.276 | 0.207 / 0.560 |
-| lymph node | 122,695 | 0.049 / 0.110 | 0.249 / 0.404 | 0.336 / 0.811 |
-| PanSci kidney | 438,842 | 0.153 / 0.449 | 2.13 / 2.50 | 2.29 / 3.31 |
-| kidney, 4 times (synthetic) | 1,755,368 | 0.603 / 1.54 | 9.77 / 12.2 | 9.57 / 18.0 |
-
-On an H100 the kidney takes 0.134 / 0.407 s, cuML 25.12 1.95 / 2.44 s.
+- TorchDR ran eager; its `compile=True` runs are in [docs/experiments.md](https://github.com/chansigit/eca-umap/blob/main/docs/experiments.md).
+- cuML 26.10 was slower than 25.12 (on all five at 1200 epochs, four at 200). On an H100 the kidney takes 0.134 / 0.407 s, cuML 25.12
+  1.95 / 2.44 s.
+- The layouts are of like quality: cluster purity the same, eca-umap's neighbour preservation a little lower (its
+  compact start; lung zoom-in 0.162 against 0.172 at 1200 epochs).
 
 ## Quality
 
@@ -146,7 +159,7 @@ On an H100 the kidney takes 0.134 / 0.407 s, cuML 25.12 1.95 / 2.44 s.
   elsewhere; cluster purity the same or higher; the distances between cluster centres are less faithful on 15 of
   19, the price of the compact start.
 
-Every experiment behind these numbers, kept or rejected, is in [docs/experiments.md](docs/experiments.md).
+Every experiment behind these numbers, kept or rejected, is in [docs/experiments.md](https://github.com/chansigit/eca-umap/blob/main/docs/experiments.md).
 
 ## Build
 

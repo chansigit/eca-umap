@@ -1817,6 +1817,110 @@ Each step of the CPU's coarsening has a parallel form with exactly the CPU's res
 pending, and the next CUB call returned it as "invalid device ordinal". The label propagation's last
 candidate list is often empty. `blocks()` now launches at least one block, and every kernel checks its bound.
 
+## Against other UMAP implementations
+
+### On the CPU (2026-12-04, 0.1.0)
+
+Jobs 54763746 (16 threads) and 54763748 (1 thread) on one Rome node (sh03-01n06, EPYC 7502), run dir `vs/`. Every
+tool gets the same kNN table (15 neighbours, the cell itself first), `min_dist` 0.5, its own default initialization
+and its own parallel mode; the time is the call that turns the table into a layout, after an untimed warm-up, one
+process per run, threads pinned:
+
+- eca-umap: the 0.1.0 wheel.
+- umap-learn 0.6.0 (`compatibility_layout=False`: the new pipeline) and 0.5.12, `random_state=None` (its parallel
+  mode; a seed makes it serial), numba warmed up on the same data.
+- brisc (a Cython port of umap-learn 0.5's layout), `hogwild` above one thread (it takes threads only then).
+- umappp 3.3.2 from our own C++ driver (scranpy 0.3.1 never parallelizes the optimization), its own time.
+- uwot 0.2.5 (R 4.4.2), `fast_sgd = TRUE` (its parallel SGD).
+
+Seconds, 16 threads:
+
+| data | cells | epochs | eca-umap | brisc | umap-learn 0.6 | umap-learn 0.5 | umappp | uwot |
+|---|---|---|---|---|---|---|---|---|
+| lung_zoom | 17,756 | 200 | 0.163 | 0.500 | 1.005 | 1.320 | 4.745 | 1.619 |
+| lung_zoom | 17,756 | 1200 | 0.453 | 2.134 | 4.928 | 5.368 | 27.22 | 5.149 |
+| pbmc_cross | 67,573 | 200 | 0.421 | 2.671 | 3.964 | 5.760 | 18.40 | 8.425 |
+| pbmc_cross | 67,573 | 1200 | 1.544 | 9.356 | 20.21 | 20.48 | 105.4 | 21.95 |
+| lymph | 122,695 | 200 | 0.698 | 5.174 | 7.260 | 18.82 | 32.19 | 15.85 |
+| lymph | 122,695 | 1200 | 2.672 | 20.17 | 37.61 | 45.31 | 188.1 | 38.30 |
+| pansci_kidney | 438,842 | 200 | 5.020 | 37.30 | 41.59 | 93.19 | 146.6 | crashed |
+| pansci_kidney | 438,842 | 1200 | 26.42 | 72.50 | 217.3 | 188.0 | 684.1 | crashed |
+
+One thread, 200 epochs: eca-umap 0.93 / 3.92 / 7.16 / 29.9 s on the four sets; brisc 4.89 / 20.4 / 36.3 / 153 s;
+umap-learn 0.6 8.44 / 40.5 / 74.0 / 303 s; umap-learn 0.5 7.94 / 34.2 / 77.3 / 340 s; umappp 6.22 / 25.6 / 47.5 /
+242 s; uwot 5.09 / 23.0 / 42.4 s, crashed on the kidney.
+
+- uwot crashed on the kidney in its spectral initialization (a segmentation fault in RSpectra's shifted
+  eigensolver, after the unshifted one failed). Its dependencies came from a personal R library; see the clean
+  library below.
+- Quality at the same epochs (`quality.py`): the 15-neighbour preservation of eca-umap's layouts is a little below
+  the others' at its compact start (lung_zoom 0.161 against 0.164-0.171 at 1200 epochs; kidney 0.020 against
+  0.021), cluster purity the same. The correlation of the distances between cluster centres, at 1200 epochs, is
+  lower than the others' on lung_zoom (0.44 against 0.56-0.60) and the kidney (0.30 against 0.32-0.44) and inside
+  their range on pbmc_cross and lymph. At 200 epochs eca-umap's kidney is not finished (purity 0.856 against
+  0.867-0.901, centre correlation 0.13); its default above 10,000 cells is 1200 epochs.
+
+### uwot in a clean library, and TorchDR, on the CPU (2026-12-05, 0.1.1)
+
+Owner 2026-12-05: "uwot 你再想办法比一下，环境调好。torchDR也要比比". Jobs 54877529 (16 threads, sh03-01n43) and
+54877534 (1 thread, sh03-01n05), Rome, same protocol as above (`vs/plan2-16.txt`, `plan2-1.txt`). eca-umap is
+snap/h21 (= the release's code, built with the GPU path, on nodes without a GPU).
+
+- **uwot** 0.2.5 with its dependencies from CRAN in a library of its own (`vs/rlib2`, R 4.4.2, gcc 12.4, CRAN's
+  flags; `Rscript --vanilla`), three ways (`uwot_one2.R`):
+  - its default, the spectral initialization through RSpectra 0.16.2: crashes on pansci_kidney here too (the same
+    segmentation fault in the shifted eigensolver), so it is RSpectra on this graph, not the old library;
+  - the same through irlba (uwot's path when RSpectra is not installed): had not finished pansci_kidney's
+    initialization after 25 minutes on 4 CPUs (job 54873824, Broadwell);
+  - `init = "spca", init_sdev = 1` from the 30 coordinates the table was built from: uwot's own fallback when a
+    spectral start is not possible (a disconnected graph). Fastest of the three on every set, and its quality is
+    the default's or better (15-neighbour preservation 0.167-0.171 on lung_zoom, centre correlation on lymph 0.46
+    against 0.21).
+- **TorchDR** 0.5 (torch 2.14.1) with its kNN search replaced by the table (below), 16 torch threads, eager.
+
+Seconds, 16 threads, 200 / 1200 epochs; uwot is the fastest of its three:
+
+| data | cells | eca-umap 0.1.1 | uwot | TorchDR |
+|---|---|---|---|---|
+| lung_zoom | 17,756 | 0.161 / 0.433 | 1.33 / 4.77 | 3.21 / 18.1 |
+| pbmc_cross | 67,573 | 0.408 / 1.50 | 4.16 / 17.6 | 12.6 / 72.6 |
+| lymph | 122,695 | 0.673 / 2.61 | 6.87 / 29.5 | 23.8 / 177 |
+| pansci_kidney | 438,842 | 5.34 / 25.3 | 21.8 / 94.0 | 126 / 748 |
+
+One thread, 200 epochs: eca-umap 0.88 / 3.80 / 7.05 / 29.1 s, uwot 4.75 / 18.6 / 33.2 / 123 s. eca-umap's times
+are within 6 % of 0.1.0's on the other node (above).
+
+### Against cuML and TorchDR on the L40S (2026-12-05)
+
+Job 54874207 (sh04-07n11), one node for all three, each the whole call from the kNN table, best of 3 after
+warm-ups (`vs/tdrjob.sh`):
+
+- eca-umap snap/h21 (`dev_test.py`, 8 host threads); every layout the same bits twice.
+- cuML 25.12 (`prof_cuml.py`), its default (non-deterministic) mode.
+- TorchDR 0.5 (`vs/prof_torchdr.py`): `torchdr.UMAP(n_neighbors=15, min_dist=0.5, max_iter=E)` with its defaults
+  otherwise (start from the PCA of X, SGD with a linear decay, 5 negatives per sampled edge). It takes no kNN
+  table, so the table goes in where it would search (`affinity_in._distance_matrix` returns the 14 neighbours after
+  the cell itself, squared: its metric), copied to the GPU inside the timed call. One of its iterations is one
+  epoch of umap-learn's edge schedule; it ran all E of them.
+
+| data | cells | eca-umap 200 | cuML 200 | TorchDR 200 | eca-umap 1200 | cuML 1200 | TorchDR 1200 |
+|---|---|---|---|---|---|---|---|
+| lung_zoom | 17,756 | 0.017 | 0.067 | 0.251 | 0.030 | 0.080 | 1.28 |
+| pbmc_cross | 67,573 | 0.034 | 0.124 | 0.410 | 0.076 | 0.279 | 1.82 |
+| lymph | 122,695 | 0.044 | 0.242 | 0.679 | 0.105 | 0.372 | 3.01 |
+| pansci_kidney | 438,842 | 0.135 | 2.089 | 3.167 | 0.443 | 2.481 | 14.63 |
+| kidney_x4 | 1,755,368 | 0.529 | 12.25 | 12.41 | 1.470 | 13.29 | 55.54 |
+
+- TorchDR's layouts are of the same quality as cuML's and eca-umap's at 1200 epochs (15-neighbour preservation
+  0.173 / 0.036 / 0.051 / 0.021 on the four sets with references, cuML 0.172 / 0.035 / 0.052 / 0.021, eca-umap 0.162
+  / 0.033 / 0.049 / 0.020; purity alike; the centre correlation lower than eca-umap's on all four).
+- The run asked for `compile=True` as well, but it fell back to eager: the science image has no C compiler, which
+  triton needs, and each `fit_transform` makes a new optimizer, which dynamo guards on, so it recompiled at every
+  fit until its limit of 8. In python:3.12-trixie (gcc 14) with the limit raised (job 54878290) it compiled, but
+  had not finished lung_zoom after 30 minutes and was cancelled.
+- kidney_x4 is synthetic: pansci_kidney's cells and three copies jittered by a quarter of each cell's
+  nearest-neighbour distance, its kNN table by brisc (63 s; `big/upsample.py`).
+
 ## Open
 
 - **Epochs by convergence per run.** The epochs a set needs do not follow its size (pbmc_T 100, ts_spleen 1200 at
