@@ -127,8 +127,8 @@ On the CPU, a Rome node (EPYC 7502), 16 pinned threads; seconds at 200 / 1200 ep
   0.1.1 took 5.05 / 27.0 s (0.1.0 here: 5.34 / 25.3 s); below 200,000 cells nothing changed.
 - One thread, 200 epochs on the kidney: eca-umap 28.2 s (0.1.2; 0.1.0 29.1 s), uwot 123 s, brisc 153 s, umap-learn 0.6 303 s.
 - eca-umap's default is 1200 epochs above 10,000 cells (200 leaves the kidney unfinished). The lymph node data at
-  the defaults with all of a node's 8 CPUs: 4.49 s on AMD Siena (EPYC 8224P), 8.53 s on Intel Skylake-SP (Xeon
-  Gold 5118). Peak memory on the lymph node data: 90 MB (1 thread) to 125 MB (16 threads) above the Python
+  the defaults with all of a node's 8 CPUs: 4.49 s on AMD Siena (EPYC 8224P), 7.94 s on Intel Skylake-SP (Xeon
+  Gold 5118; 0.1.2: 8.57 s). Peak memory on the lymph node data: 90 MB (1 thread) to 125 MB (16 threads) above the Python
   process, against 370 MB for umap-learn.
 
 On a GPU (`device="cuda"`), one L40S node for all three, best of 3; cuML's UMAP (RAPIDS 25.12) from its spectral
@@ -179,6 +179,10 @@ image, its version marked with the commit (`0.1.1+g<commit>`; `eca_umap.__versio
 
 ## Changes
 
+- **0.1.3**: Intel Skylake-SP runs the generic AVX-512 kernel, faster there than the Skylake-tuned build, which is
+  gone (`ECA_UMAP_ARCH=skx` no longer exists): 6 to 16 % at the default epochs (Xeon Gold 5118, 8 threads: PanSci
+  kidney 37.4 -> 31.5 s, lymph node 8.57 -> 7.94 s, with `fuzzy_graph`). `fuzzy_graph` transposes in parallel
+  (PanSci kidney, 16 threads: 0.35 -> 0.22 s). Same layouts as 0.1.2, bit for bit.
 - **0.1.2**: above `negative_selection_range` cells (200,000) the CPU layout ranks its hard negatives' order in
   parallel; 0.1.1 did it on one thread, half of each epoch at 16 threads (PanSci kidney, 438,842 cells, 16 threads:
   27.0 -> 11.4 s at the default 1200 epochs). Ctrl-C (any Python signal handler that raises) stops a CPU layout
