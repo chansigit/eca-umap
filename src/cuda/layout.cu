@@ -6,6 +6,7 @@
 // G lanes per node (16 by default), against the coordinates of the epoch's start, as on the CPU: the result does not
 // depend on the order in which the nodes run. A node's forces are summed in one fixed order set by its data, G and
 // U (below): the same bits from run to run, and on every GPU tried (2080 Ti, V100, L40S, same build).
+#include <cuda/atomic>
 #include <cuda_runtime.h>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_reduce.cuh>
@@ -46,7 +47,7 @@ struct Args {
     i64 n;
     const i64* ptr;
     const float2* er;          // per entry: (neighbour's index as bits, w / w_max), one 8-byte load for both
-    const Step* steps;
+    Step cur;                  // this epoch's, set by the host before each launch: a kernel parameter, not a load
     const double* scale;       // adaptive negative scale (device), null: 1
     float c_neg, a, b, att_k, k0, ig, igg, gi, gcap, b1, b2;
     u32 neg_range;
@@ -106,8 +107,26 @@ __device__ __forceinline__ void adam_store(const Args& A, const Step& S, i64 i, 
 // U rounds per step: every position the step needs is fetched before the first term is computed, so a lane has up
 // to 2U gathers in flight (ncu, V100: half the cycles wait on them). The terms are added round by round; U changes
 // how the compiler fuses multiplies and adds, so each U has its own bits (the same on every GPU tried).
+#ifndef EU_MINB
+#define EU_MINB 1  // blocks per SM the epoch kernel must allow (experiments: -DEU_MINB=6)
+#endif
+// The epoch kernel's threads per block: the smallest of 64 and 128 with which the SM's block limit still lets every
+// thread slot fill (epoch_block, at run time): 64 on most GPUs, 128 where an SM holds at most 16 blocks of 1,536
+// threads (sm_86). A block's place on the SM is freed only when its slowest node is done, so smaller blocks keep
+// more warps busy: kidney -11 % on the H100 and on an A30, -5 % on a 2080 Ti, -6 % on a 3090 with 128 (64 there:
+// +1 %), the same on the L40S (docs/experiments.md, v20). Same bits: a node's sums do not depend on its block.
+constexpr int EU_ETPB = 128;  // the most epoch_block chooses (the kernels' launch bound)
+inline int epoch_block() {
+    int dev = 0, tpsm = 0, bpsm = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&tpsm, cudaDevAttrMaxThreadsPerMultiProcessor, dev));
+    CK(cudaDeviceGetAttribute(&bpsm, cudaDevAttrMaxBlocksPerMultiprocessor, dev));
+    int b = 64;
+    while (b < EU_ETPB && b * bpsm < tpsm) b *= 2;
+    return b;
+}
 template <int G, int U>
-__global__ void __launch_bounds__(TPB) epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
+__global__ void __launch_bounds__(EU_ETPB, EU_MINB) epoch_warp_kernel(Args A, int ep, const float2* __restrict__ xy,
                                                                float2* __restrict__ out, float4* __restrict__ mv,
                                                                const float2* __restrict__ neg_xy,
                                                                const i32* __restrict__ rank) {
@@ -124,7 +143,7 @@ __global__ void __launch_bounds__(TPB) epoch_warp_kernel(Args A, int ep, const f
     const float2 p = xy[i];
     const float4 m0 = lane == 0 ? mv[i] : make_float4(0, 0, 0, 0);
     const i32 rk = rank && lane == 0 ? rank[i] : 0;
-    const Step S = A.steps[ep];
+    const Step S = A.cur;
     const float K = A.scale ? (float)(*A.scale) * A.k0 : A.k0;
     const float nf = (float)ep, nf1 = (float)(ep - 1), rcn = A.c_neg;
     const float a = A.a, b = A.b;
@@ -209,7 +228,7 @@ __global__ void __launch_bounds__(TPB) epoch_heavy_kernel(Args A, int ep, const 
     const i64 i = heavy[blockIdx.x];
     const i64 e0 = A.ptr[i], e1 = A.ptr[i + 1];
     const float2 p = xy[i];
-    const Step S = A.steps[ep];
+    const Step S = A.cur;
     const float K = A.scale ? (float)(*A.scale) * A.k0 : A.k0;
     const float nf = (float)ep, nf1 = (float)(ep - 1), rcn = A.c_neg;
     const float a = A.a, b = A.b;
@@ -450,20 +469,24 @@ __global__ void __launch_bounds__(TPB) wpass_kernel(i64 n, i64 B, int ep, const 
     if (tid < WD) {
         // look-back: tag = epoch, pass, flag (1: this tile's count, 2: count of this tile and all before it)
         const u32 tag = (u32)ep * 8u + (LAST ? 4u : 0u);
-        u64* st = status + ((LAST ? tiles : 0) + tile) * WD + tid;
+        // a word holds its flag and its count together, so relaxed device-scope atomics suffice (volatile worked the
+        // same in practice, but is not an atomic in CUDA's memory model: Codex review 2026-12-05)
+        using Word = cuda::atomic_ref<u64, cuda::thread_scope_device>;
+        u64* row = status + (LAST ? tiles : 0) * WD + tid;
+        Word st(row[tile * WD]);
         u32 excl = 0;
         if (tile) {
-            *(volatile u64*)st = ((u64)(tag + 1) << 32) | tot;
+            st.store(((u64)(tag + 1) << 32) | tot, cuda::memory_order_relaxed);
             for (i64 t = tile - 1;; --t) {
-                const volatile u64* q = status + ((LAST ? tiles : 0) + t) * WD + tid;
+                Word q(row[t * WD]);
                 u64 s;
-                do s = *q;
+                do s = q.load(cuda::memory_order_relaxed);
                 while ((u32)(s >> 32) != tag + 1 && (u32)(s >> 32) != tag + 2);
                 excl += (u32)s;
                 if ((u32)(s >> 32) == tag + 2) break;
             }
         }
-        *(volatile u64*)st = ((u64)(tag + 2) << 32) | (excl + tot);
+        st.store(((u64)(tag + 2) << 32) | (excl + tot), cuda::memory_order_relaxed);
         s_toff[tid] = toff;
         s_adj[tid] = gstart + excl - toff;  // modulo 2^32: plus a tile position it is the node's position (< n)
     }
@@ -600,8 +623,10 @@ bool gpu_available(std::string* info) {
     cudaGetDevice(&dev);
     cudaDeviceProp prop;
     cudaGetDeviceProperties(&prop, dev);
-    if (info) *info = std::string(prop.name) + " (sm_" + std::to_string(prop.major) + std::to_string(prop.minor) + ")";
-    return true;
+    const std::string name = std::string(prop.name) + " (sm_" + std::to_string(prop.major) + std::to_string(prop.minor) + ")";
+    const cudaError_t k = kernels_here();
+    if (info) *info = k == cudaSuccess ? name : name + ": " + cudaGetErrorString(k);
+    return k == cudaSuccess;
 }
 
 __global__ void ratio_kernel(i64 m, const i32* idx, const float* w, const float* wmax, float2* er) {
@@ -693,7 +718,6 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     A.ptr = g.ptr.p;
     A.er = d_er.p;
     A.q = d_q.p;
-    A.steps = d_steps.p;
     A.scale = small ? nullptr : d_state.p;
     A.c_neg = (float)(p.nsr / 1.5);
     A.a = (float)p.a;
@@ -728,8 +752,9 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     }
 
     int ep_now = 0;
+    const int etpb = epoch_block();
     auto launch = [&](auto kern, int lanes, const float2* c, float2* x) {
-        kern<<<blocks((i64)lanes * n), TPB>>>(A, ep_now, c, x, d_mv.p, window ? d_sorted.p : c,
+        kern<<<(unsigned)(((i64)lanes * n + etpb - 1) / etpb), etpb>>>(A, ep_now, c, x, d_mv.p, window ? d_sorted.p : c,
                                               window ? d_rank.p : nullptr);
     };
     float2 *cur = d_xy.p, *nxt = d_out.p;
@@ -751,9 +776,10 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
             }
         }
         ep_now = ep;
+        A.cur = steps[ep];
 #define EU_K(g, u) if (G == g && U == u) launch(epoch_warp_kernel<g, u>, g, cur, nxt); else
         EU_K(16, 2) EU_K(16, 1) EU_K(32, 2) EU_K(32, 1) EU_K(8, 2) EU_K(8, 1)
-        throw std::invalid_argument("ECA_UMAP_CUDA_LANES must be 8, 16 or 32 and ECA_UMAP_CUDA_UNROLL 1 or 2");
+        throw std::invalid_argument("ECA_UMAP_CUDA_LANES / ECA_UMAP_CUDA_UNROLL: no such kernel");
 #undef EU_K
         if (n_heavy)
             epoch_heavy_kernel<<<n_heavy, TPB>>>(A, ep, d_heavy.p, cur, nxt, d_mv.p, window ? d_sorted.p : cur,

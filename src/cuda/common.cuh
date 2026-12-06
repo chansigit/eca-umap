@@ -2,6 +2,8 @@
 #pragma once
 #include <cuda_runtime.h>
 
+#include <climits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -15,17 +17,32 @@ void check(cudaError_t e, const char* what) {
 }
 #define CK(x) check((x), #x)
 
+// Whether this build's kernels run on the current device (makes its context): not on a GPU older than the oldest
+// architecture compiled (setup.py's CUDA_ARCHS), nor on one another process holds in exclusive-process mode. Asked
+// before any launch: after a failed launch, CUB's first call caches a device count of -1 for the whole process and
+// every later call fails as "invalid device ordinal".
+__global__ void probe_kernel() {}
+inline cudaError_t kernels_here() {
+    cudaFuncAttributes fa;
+    const cudaError_t e = cudaFuncGetAttributes(&fa, probe_kernel);
+    if (e != cudaSuccess) cudaGetLastError();
+    return e;
+}
+
 // Device memory comes from one stream-ordered pool of ours (cudaMallocFromPoolAsync on the legacy stream, where
 // every kernel runs): a free returns the block to the pool without the device-wide synchronization cudaFree does,
 // and the next allocation of the same call reuses it. umap() runs 20 to 40 allocate-free pairs per level; each
 // cudaFree stopped the host until the device was idle. The entry points release the pool's memory when they
 // return (TrimPool), so nothing stays held between calls.
-inline cudaMemPool_t pool() {  // one per device (the current one)
+inline cudaMemPool_t pool() {  // one per device (the current one); calls from several Python threads (no GIL) lock
     static cudaMemPool_t P[64] = {};
+    static std::mutex mu;
     int dev = 0;
     CK(cudaGetDevice(&dev));
     if (dev < 0 || dev >= 64) throw std::runtime_error("eca-umap CUDA: device number above 63");
+    std::lock_guard<std::mutex> lock(mu);
     if (!P[dev]) {
+        check(kernels_here(), "eca-umap's kernels on this GPU");
         cudaMemPoolProps props = {};
         props.allocType = cudaMemAllocationTypePinned;
         props.handleTypes = cudaMemHandleTypeNone;
@@ -43,8 +60,10 @@ inline cudaMemPool_t pool() {  // one per device (the current one)
 struct TrimPool {
     ~TrimPool() {
         try {
+            Clock t = clock_now();
             cudaStreamSynchronize(0);
             cudaMemPoolTrimTo(pool(), 0);
+            if (verbose()) report("device memory given back", t);
         } catch (...) {  // a destructor may run during an exception: never throw from it
         }
     }
@@ -87,7 +106,13 @@ struct DevCsr {
     Dev<float> w;
 };
 
+// cub's counts are int: the device path takes graphs of up to 2^31 - 1 entries (the CPU's has no such limit)
+inline void check_entries(i64 m) {
+    if (m > INT_MAX) throw std::overflow_error("eca-umap CUDA: " + std::to_string(m) + " graph entries, above 2^31 - 1; use device='cpu'");
+}
+
 inline DevCsr upload(const Csr& g) {
+    check_entries(g.nnz());
     DevCsr d;
     d.n = g.n;
     d.nnz = g.nnz();

@@ -33,7 +33,7 @@ KERNELS = {
 # systems take an object compiled on an older glibc; tools/build-wheels.sh compiles it once for all its wheels.
 CUDA = os.environ.get("ECA_UMAP_CUDA", "")
 CUDA_OBJ = os.environ.get("ECA_UMAP_CUDA_OBJ", "")
-CUDA_ARCHS = os.environ.get("ECA_UMAP_CUDA_ARCHS", "60,70,75,80,86,89,90").split(",")
+CUDA_ARCHS = os.environ.get("ECA_UMAP_CUDA_ARCHS", "70,75,80,86,89,90").split(",")
 
 
 class BuildExt(build_ext):
@@ -52,7 +52,7 @@ class BuildExt(build_ext):
         if CUDA_OBJ and os.path.exists(CUDA_OBJ):
             objects.append(CUDA_OBJ)
         elif CUDA:
-            # the GPU layout (src/cuda/) for every GPU generation from Pascal on, PTX for later ones; the CUDA runtime
+            # the GPU layout (src/cuda/) for every GPU generation from Volta on, PTX for later ones; the CUDA runtime
             # linked statically, so the module needs only the driver, and only when a GPU is used
             obj = CUDA_OBJ or os.path.join(tmp, "cuda_layout.o")
             gencode = [f"-gencode=arch=compute_{a},code=sm_{a}" for a in CUDA_ARCHS]

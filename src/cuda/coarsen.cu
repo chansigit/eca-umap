@@ -7,6 +7,7 @@
 #include <cub/device/device_run_length_encode.cuh>
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_select.cuh>
+#include <cub/iterator/counting_input_iterator.cuh>
 
 #include <algorithm>
 #include <vector>
@@ -214,9 +215,13 @@ __global__ void pair_kernel(i64 m, i64 n, const i64* ptr, const i32* idx, const 
 // float64 sums themselves and their sum depends on the order. Kidney's levels 2 and 3 have runs of 265,611 and
 // 229,349 entries, each a chain of dependent additions in one thread (13.6 and 11.8 ms on a 2080 Ti, a load's wait
 // in every link): the values come 16 at a time, the next 16 loaded while these are added. Same order, same bits.
+// Runs of LONG_RUN entries or more are summed on the host (below), in the same order: an addition costs about 1 ns
+// there against 22 ns on GPUs with slow float64 (the L40S). The host sums before run_sum_kernel starts: the copies
+// would wait for it on the same stream.
+constexpr int LONG_RUN = 4096;
 __global__ void run_sum_kernel(i64 runs, const int* off, const int* len, const double* val, double* out) {
     const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= runs) return;
+    if (t >= runs || len[t] >= LONG_RUN) return;
     constexpr int C = 16;
     double s = 0.0;
     int k = off[t];
@@ -239,6 +244,22 @@ __global__ void run_sum_kernel(i64 runs, const int* off, const int* len, const d
     }
     for (; k < e; ++k) s = __dadd_rn(s, val[k]);
     out[t] = s;
+}
+
+struct IsLongRun {
+    const int* len;
+    __device__ bool operator()(int t) const { return len[t] >= LONG_RUN; }
+};
+__global__ void gather_runs_kernel(int m, const int* id, const int* off, const int* len, int* o, int* l) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < m) {
+        o[j] = off[id[j]];
+        l[j] = len[id[j]];
+    }
+}
+__global__ void put_runs_kernel(int m, const int* id, const double* sum, double* out) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < m) out[id[j]] = sum[j];
 }
 
 __global__ void split_kernel(i64 m, const u64* key, int qbits, i32* col, int* rowcnt) {
@@ -430,7 +451,40 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed
         int ns = 0;
         nrun.to_host(&ns, 1);
         cub_call([&](void* t, size_t& b) { return cub::DeviceScan::ExclusiveSum(t, b, rlen.p, roff.p, ns); });
+        // the long runs are summed on the host first, their values brought over a chunk at a time into one small
+        // buffer (a buffer for all of them, 6 MB on kidney's level 1, cost 2 ms of page faults); then the device
+        // sums the others
+        Dev<int> lid(ns), nl(1);
+        cub_call([&](void* t, size_t& b) {
+            return cub::DeviceSelect::If(t, b, cub::CountingInputIterator<int>(0), lid.p, nl.p, ns,
+                                         IsLongRun{rlen.p});
+        });
+        int nlong = 0;
+        nl.to_host(&nlong, 1);
+        std::vector<double> ls(nlong);
+        if (nlong) {
+            std::vector<int> lo(nlong), ll(nlong);
+            Dev<int> loff(nlong), llen(nlong);
+            gather_runs_kernel<<<blocks(nlong), TPB>>>(nlong, lid.p, roff.p, rlen.p, loff.p, llen.p);
+            loff.to_host(lo.data(), nlong);
+            llen.to_host(ll.data(), nlong);
+            constexpr int CH = 32768;
+            std::vector<double> buf(CH);
+            for (int j = 0; j < nlong; ++j) {
+                double s = 0.0;
+                for (int k0 = 0; k0 < ll[j]; k0 += CH) {
+                    const int c = std::min(CH, ll[j] - k0);
+                    CK(cudaMemcpy(buf.data(), val2.p + lo[j] + k0, c * sizeof(double), cudaMemcpyDeviceToHost));
+                    for (int k = 0; k < c; ++k) s += buf[k];
+                }
+                ls[j] = s;
+            }
+        }
         run_sum_kernel<<<blocks(ns), TPB>>>(ns, roff.p, rlen.p, val2.p, val.p);
+        if (nlong) {
+            Dev<double> dls(ls.data(), nlong);
+            put_runs_kernel<<<blocks(nlong), TPB>>>(nlong, lid.p, dls.p, val.p);
+        }
         C.S.n = parts;
         C.S.nnz = ns;
         C.S.ptr = Dev<i64>(parts + 1);

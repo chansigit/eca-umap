@@ -2,8 +2,8 @@
 
 UMAP layouts as umap-learn 0.6 computes them with its new pipeline (`init="recursive"`,
 `optimizer="adam"`), written in C++ for the CPU: multithreaded, with an epoch kernel built for each common
-CPU family, and small in memory. It lays out a fuzzy graph you already have, for example scanpy's
-`connectivities`, so a clustering and the layout use the same graph.
+CPU family, and small in memory; and in CUDA for NVIDIA GPUs (`device="cuda"`). It lays out a fuzzy graph you
+already have, for example scanpy's `connectivities`, so a clustering and the layout use the same graph.
 
 It was written for ECA-RSI, where the layout of a 120,000-cell atlas has to take seconds, not minutes.
 
@@ -69,6 +69,20 @@ The epoch kernel is compiled for AMD Zen 2 and Zen 4, Intel Skylake-SP, generic 
 baseline x86-64; the fastest one the CPU supports is chosen at run time. `eca_umap.kernel_name()` tells which;
 `ECA_UMAP_ARCH=<name>` forces one. No `-ffast-math`: inputs with NaN or infinity are rejected.
 
+## GPUs
+
+`device="cuda"` (in `umap` and `fuzzy_graph`) computes on the current CUDA device: from a kNN table the graph,
+the initialization and the layout, from a graph the last two. NVIDIA GPUs from Volta (sm_70) on; the CUDA
+runtime is linked in, so only the driver is needed. `eca_umap.gpu_info()` tells whether the current device
+can run eca-umap and which it is, or why not (an older GPU, or one another process holds in
+exclusive-process mode); `device="cuda"` then stops with the same reason.
+
+- The same layout on every GPU, bit for bit, and from run to run. It is not the CPU's layout bit for bit (the
+  order of each cell's sums differs) but the same in quality. The graph differs from the CPU's in the last bits
+  of a few weights (CUDA's `exp` is not glibc's); the coarsening of the initialization is exactly the CPU's.
+- Device memory comes from a pool of eca-umap's own and is given back when the call returns.
+- Graphs of up to 2^31 - 1 entries (larger ones raise `OverflowError`; the CPU has no such limit).
+
 ## Differences from umap-learn 0.6
 
 Besides the two defaults above, one change on purpose:
@@ -105,6 +119,20 @@ The time grows with the epochs: with `n_epochs=200`, eca-umap takes 6.88 s / 0.6
 Intel Skylake-SP (Xeon Gold 5118). Peak memory on the lymph node data: 90 MB (1 thread) to 125 MB (16 threads)
 above the Python process, against 370 MB for umap-learn.
 
+On a GPU (`device="cuda"`), from the same kNN tables, against cuML's UMAP (RAPIDS 25.12 and 26.10, its spectral
+start), each the whole call from the table (graph, start, layout), best of 3, the same L40S node; seconds at 200 /
+1200 epochs:
+
+| data | cells | eca-umap | cuML 25.12 | cuML 26.10 |
+|---|---|---|---|---|
+| lung zoom-in | 17,756 | 0.019 / 0.031 | 0.054 / 0.100 | 0.079 / 0.291 |
+| PBMC68k cross-sample | 67,573 | 0.037 / 0.078 | 0.153 / 0.276 | 0.207 / 0.560 |
+| lymph node | 122,695 | 0.049 / 0.110 | 0.249 / 0.404 | 0.336 / 0.811 |
+| PanSci kidney | 438,842 | 0.153 / 0.449 | 2.13 / 2.50 | 2.29 / 3.31 |
+| kidney, 4 times (synthetic) | 1,755,368 | 0.603 / 1.54 | 9.77 / 12.2 | 9.57 / 18.0 |
+
+On an H100 the kidney takes 0.134 / 0.407 s, cuML 25.12 1.95 / 2.44 s.
+
 ## Quality
 
 - **At umap-learn's settings** (`init_scale=1, n_epochs=200`), against umap-learn 0.6 over 10 seeds each on five
@@ -126,13 +154,18 @@ pip install .            # x86-64 Linux; needs g++ with OpenMP, Cython 3, numpy,
 pytest tests             # with umap-learn 0.6 reference values stored in tests/data
 ```
 
+`ECA_UMAP_CUDA=<CUDA toolkit> pip install .` adds the GPU path (nvcc 12; `ECA_UMAP_CUDA_ARCHS`, default
+`70,75,80,86,89,90`, lists the GPU generations compiled); `CUDA=<toolkit>` does the same for
+`tools/build-wheels.sh`.
+
 The release wheels come from `tools/build-wheels.sh` (apptainer): `general` builds them in the manylinux_2_28
 image for CPython 3.9 to 3.13; `image` builds one CPython 3.12 wheel in python:3.12-trixie for ECA-RSI's compute
 image, its version marked with the commit (`0.1.1+g<commit>`; `eca_umap.__version__` reports it).
 
 ## Changes
 
-- **0.1.1**: invalid input is rejected with an error instead of reaching the C++ code (a malformed CSR graph,
+- **0.1.1**: `device="cuda"`: the graph, the initialization and the layout on an NVIDIA GPU (above). Invalid
+  input is rejected with an error instead of reaching the C++ code (a malformed CSR graph,
   `num_threads` below 1, float or repeated neighbour ids in a kNN table, NaN in any row of `data`, non-finite or
   out-of-range parameters); `n_epochs=0` returns the initialization; missing neighbours (-1) no longer move the
   bandwidth; strided CSR arrays are accepted; 64-bit offsets throughout; the epoch buffers are allocated once per

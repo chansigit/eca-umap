@@ -206,6 +206,7 @@ DevCsr gpu_fuzzy_graph_dev(i64 n, int k, const T* ki, const float* kd, bool fix_
     i64 m = 0;
     CK(cudaMemcpy(&m, off.p + n, sizeof(i64), cudaMemcpyDeviceToHost));
     const i64 N = 2 * m;
+    check_entries(N);  // before the union, both directions of every entry
     Dev<u64> key(N), key2(N);
     Dev<float> val(N), val2(N);
     keys_kernel<<<blocks(32 * n), TPB>>>(n, K, a_idx.p, a_w.p, a_len.p, off.p, m, key.p, val.p);

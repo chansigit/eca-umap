@@ -60,10 +60,11 @@ std::vector<float> base_case(const Csr& G, const std::vector<float>& D, const Sa
         double f[2] = {0, 0};
         for (i64 k = 0; k < m; ++k) { f[0] += D[2 * k]; f[1] += D[2 * k + 1]; }
         const float f0 = (float)(f[0] / (double)m), f1 = (float)(f[1] / (double)m);
-        for (i64 i = 0; i < n; ++i) {
+        S.each(n, [&](i64 i) {
             const i64 k = S.pos[i];
-            if (k >= 0) { res[2 * i] = D[2 * k]; res[2 * i + 1] = D[2 * k + 1]; }
-        }
+            res[2 * i] = D[2 * k];
+            res[2 * i + 1] = D[2 * k + 1];
+        });
         for (i64 i = 0; i < n; ++i) {
             if (S.pos[i] >= 0) continue;
             float tw = 0.0f, s0 = 0.0f, s1 = 0.0f;
@@ -397,28 +398,29 @@ void procrustes(const float* D, const float* X, i64 m, float rot[4]) {
 // anchor of each part: the mean of its sampled members' anchors (parts without one stay unsampled)
 void part_anchors(const i32* labels, i64 n, i64 parts, const std::vector<float>& D, const Sampled& S,
                   std::vector<float>& D2, Sampled& S2) {
+    // over the sampled nodes only (at most 16,384 below the top level), in node order as before
     std::vector<i64> cnt(parts, 0);
     std::vector<double> acc(2 * parts, 0.0);
-    for (i64 i = 0; i < n; ++i) {
-        const i64 k = S.at(i);
-        if (k >= 0) ++cnt[labels[i]];
-    }
+    S.each(n, [&](i64 i) { ++cnt[labels[i]]; });
     std::vector<double> inv(parts);
     for (i64 P = 0; P < parts; ++P) inv[P] = cnt[P] ? 1.0 / (double)cnt[P] : 0.0;
-    for (i64 i = 0; i < n; ++i) {
+    S.each(n, [&](i64 i) {
         const i64 k = S.at(i);
-        if (k < 0) continue;
         const i64 P = labels[i];
         acc[2 * P] += inv[P] * (double)D[2 * k];
         acc[2 * P + 1] += inv[P] * (double)D[2 * k + 1];
-    }
+    });
     S2.all = std::all_of(cnt.begin(), cnt.end(), [](i64 c) { return c > 0; });
     S2.pos.clear();
+    S2.nodes.clear();
     D2.clear();
     if (!S2.all) S2.pos.assign(parts, -1);
     for (i64 P = 0; P < parts; ++P) {
         if (!cnt[P]) continue;
-        if (!S2.all) S2.pos[P] = (i64)D2.size() / 2;
+        if (!S2.all) {
+            S2.pos[P] = (i64)D2.size() / 2;
+            S2.nodes.push_back(P);
+        }
         D2.push_back((float)acc[2 * P]);
         D2.push_back((float)acc[2 * P + 1]);
     }
@@ -440,8 +442,7 @@ std::vector<float> centre_and_rotate(std::vector<double>& ex, i64 n, const std::
     } else {
         std::vector<float> sel;
         sel.reserve(D.size());
-        for (i64 i = 0; i < n; ++i)
-            if (S.pos[i] >= 0) { sel.push_back(res[2 * i]); sel.push_back(res[2 * i + 1]); }
+        S.each(n, [&](i64 i) { sel.push_back(res[2 * i]); sel.push_back(res[2 * i + 1]); });
         procrustes(D.data(), sel.data(), (i64)sel.size() / 2, rot);
     }
     for (i64 i = 0; i < n; ++i) {
@@ -484,6 +485,9 @@ Sampled sampled_of(i64 n, const float* anchor, const std::vector<i64>& sample, s
         S.all = false;
         S.pos.assign(n, -1);
         for (size_t k = 0; k < sample.size(); ++k) S.pos[sample[k]] = (i64)k;
+        S.nodes = sample;
+        std::sort(S.nodes.begin(), S.nodes.end());
+        S.nodes.erase(std::unique(S.nodes.begin(), S.nodes.end()), S.nodes.end());
         D.assign(anchor, anchor + 2 * sample.size());
     }
     return S;

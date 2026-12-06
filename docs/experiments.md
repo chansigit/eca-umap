@@ -1234,7 +1234,8 @@ which is not merged or released; run directory `$RUNS/eca-umap-20261203/gpu`.
   - The coarsening is exactly equal to the CPU's: labels, summed weights and transition graph, compared on
     lung_zoom, lymph and pansci_kidney, levels 1 and 2.
   - The graph differs in at most 1 ulp of a weight, in 262 of 378k weights on lung_zoom. The cause is CUDA's
-    float64 `exp`, which is not glibc's.
+    float64 `exp`, which is not glibc's. This is a measurement, not a bound: the Codex review of 2026-12-05
+    reported a constructed four-node table with a 2 ulp difference.
 - **Not bit-equal to the CPU.** Only the summation order within a node differs, so the statistics are the same.
   The GPU layout is bit-identical from run to run.
 - **Build.** nvcc 12.8 fails on trixie's glibc 2.41 headers, so `src/cuda/all.cu` is compiled on the host with
@@ -1509,6 +1510,159 @@ which is not merged or released; run directory `$RUNS/eca-umap-20261203/gpu`.
     The kernels save 4 µs, the three launches fewer about 13 µs. The second pass's random reads and writes (each node's
     position and its rank) are most of its time; the earlier estimate of 30 to 35 µs for the whole step assumed they
     would get cheaper, and they did not.
+- **Where the epoch kernel's time goes now** (Nsight Compute, L40S, job 54811152, one mid-run epoch, v19, clocks
+  at base as ncu sets them): issued warps per scheduler 0.70 (lymph) / 0.72 (kidney); 17.4 of 32 threads active per
+  warp; 48 registers, theoretical occupancy 83 % (5 blocks of 256), achieved 63 %; L2 hit rate 81 %, L1 13-14 %.
+  Sampled stalls: long scoreboard (gathers) 25 %, wait (fixed-latency dependencies) 24-27 %, not selected 14-15 %,
+  selected 10 %, short scoreboard (MUFU) 7-8 %, branch resolving 6 %, math pipe throttle 5-6 %.
+- **What a node's lanes do in an epoch** (CPU model of the pruned graph, `/tmp/lanesim.py`-style count, epochs 300,
+  600, 900 alike): kidney rows of 23.6 entries (at most 252), 7.0 firing (30 %), 24.4 negatives; lymph 22.7, 6.9,
+  23.9. With 16 lanes and 2 rounds a step a node steps through 32 slots per iteration, 1.26 iterations on average
+  (a warp's two nodes take the larger count). Of those slots 15 % carry an attraction and 52 % a repulsion, and
+  the attraction branch is issued for the whole warp whenever one lane's edge fires: the 17 of 32 active threads
+  ncu reports.
+- **v20: 64 threads per block for the epoch kernel** (was 256). A block's place on the SM is freed only when its
+  slowest node is done; with 4 nodes a block instead of 16 the place comes back sooner. Same bits on every set and
+  GPU tried (a node's sums do not depend on its block). Main layout at 1200 epochs, seconds:
+
+  | GPU (job) | block | lung | pbmc | lymph | kidney |
+  |---|---|---|---|---|---|
+  | H100 (54834130) | 256 | 0.018 | 0.056 | 0.079 | 0.372 |
+  | | 128 | 0.018 | 0.052 | 0.073 | 0.336 |
+  | | 64 | 0.018 | 0.053 | 0.073 | 0.331 |
+  | L40S (54811816) | 256 | 0.016 | 0.050 | 0.073 | 0.362 |
+  | | 128 | 0.016 | 0.049 | 0.073 | 0.359 |
+  | | 64 | 0.015 | 0.049 | 0.073 | 0.360 |
+  | A30 MIG slice, dev (sm_80) | 256 | 0.115 | 0.547 | 0.922 | 4.17 |
+  | | 128 | 0.107 | 0.484 | 0.820 | 3.76 |
+  | | 64 | 0.107 | 0.475 | 0.807 | 3.69 |
+  | RTX 2080 Ti (54835820) | 256 | 0.037 | 0.118 | 0.198 | 1.277 |
+  | | 128 | 0.035 | 0.112 | 0.183 | 1.223 |
+  | | 64 | 0.034 | 0.111 | 0.180 | 1.211 |
+  | V100 (54835791) | 256 | 0.026 | 0.109 | 0.168 | 0.904 |
+  | | 128 | 0.025 | 0.099 | 0.153 | 0.849 |
+  | | 64 | 0.025 | 0.098 | 0.151 | 0.839 |
+  | RTX 3090 (54835821) | 256 | 0.024 | 0.091 | 0.143 | 0.717 |
+  | | 128 | 0.023 | 0.083 | 0.133 | 0.672 |
+  | | 64 | 0.024 | 0.089 | 0.141 | 0.721 |
+
+  The 3090 is the exception: 64 is no better than 256 there, 128 is 6 % faster. Its SM (sm_86) holds 1,536
+  threads but at most 16 blocks, so blocks of 64 fill only 1,024 thread slots. The L40S (sm_89) allows 24 blocks
+  of its 1,536 threads, the 2080 Ti (sm_75) 16 of 1,024, the others 32 of 2,048: there 64 fills every slot. The
+  block size is therefore chosen at run
+  time (`epoch_block`): the smallest of 64 and 128 with which the SM's block limit fills its threads, 128 on sm_86,
+  64 elsewhere.
+
+- **Rejected: one term per lane and slot** (`epoch_mix_kernel`, snapshot h12, removed). From the lane-use count
+  above: a lane whose edge fires computes the attraction, the other lanes take the node's next negatives in lane
+  order (a ballot and a popcount), so no lane idles while the warp runs the attraction branch. Attraction and
+  repulsion share the distance, the power and a s^b + 1. The order of a node's sums changes, so the bits do too.
+  Wall time of a call at 1200 epochs, seeds 0-2 (`qualmix.py`, jobs 54836696 H100 and 54836695 L40S):
+
+  | data | H100 warp | H100 mix 16:2 | H100 mix 8:4 | L40S warp | L40S mix 16:2 |
+  |---|---|---|---|---|---|
+  | lung | 0.034 | 0.038 | 0.044 | 0.030 | 0.033 |
+  | pbmc | 0.082 | 0.094 | 0.107 | 0.078 | 0.082 |
+  | lymph | 0.109 | 0.127 | 0.137 | 0.111 | 0.116 |
+  | kidney | 0.411 | 0.488 | 0.495 | 0.457 | 0.480 |
+
+  Slower everywhere, 5 % (L40S) to 19 % (H100) on kidney: the ballot, the shared term's extra selects and the
+  negatives' index arithmetic cost more than the idle lanes did. Quality was the same within the seeds' spread
+  (kNN preservation, Leiden purity, centroid rho, span, edge length). The metrics were identical on the H100 and
+  the L40S for every configuration and seed, one more check that the bits do not depend on the GPU.
+- **Line by line** (Nsight Compute source counters, build with `-lineinfo`, L40S, job 54836304, kidney, one
+  mid-run epoch, 64-thread blocks; 12,752 stall samples). The top lines:
+  - 15.2 %: the first use of a row entry (`k = nf * x.y`), waiting for its load (long scoreboard). A node's work
+    is a chain of three dependent loads: the row's offsets, its entries, the neighbours' positions. Both rounds'
+    entry loads are already issued together, so the wait is the chain itself.
+  - 4.3 %: the row salt, waiting for this epoch's `Step` (a global load every thread made); 3.8 % the row offsets.
+  - Under 3.5 % each: the attraction branch, the two `__powf`, the Adam step's square roots, the negative count's
+    division, the negatives' gather.
+  - Follow-up v21, kept: this epoch's `Step` travels in the kernel's parameters (`Args::cur`, set by the host before
+    each launch) instead of a load. Same bits. Main layout at 1200 epochs (jobs 54838232, 54838227, h13 against
+    h16): H100 kidney 0.329 -> 0.326 s, kidney_x4 1.135 -> 1.120 s; L40S kidney 0.366 -> 0.365 s, kidney_x4 1.143
+    -> 1.138 s. The 3090 (job 54838240) cannot tell 1-3 % apart: it slows as it warms up, kidney 0.672 s in the first
+    round and 0.737-0.926 s in the second, whichever build runs.
+- **Rejected: each row's first 32 entries in a padded table** (ELL, `ECA_UMAP_CUDA_ELL=1` in snapshot h15,
+  removed). Slot c of node i at i * 32 + c, zeros past the row's end (a ratio of 0 never fires), so a node's
+  first entry loads need not wait for its row offsets: the chain of three dependent loads above becomes two. Same
+  bits. Main layout at 1200 epochs, seconds (jobs 54837467 L40S, 54837468 H100, 54837469 RTX 3090):
+
+  | | L40S kidney | L40S kidney_x4 | H100 kidney | H100 kidney_x4 | 3090 kidney | 3090 kidney_x4 |
+  |---|---|---|---|---|---|---|
+  | h13 | 0.361 | 1.131 | 0.330 | 1.135 | 0.671 | 4.747 |
+  | h15, table off | 0.363 | 1.149 | 0.337 | 1.152 | 0.704 | 4.806 |
+  | h15, table on | 0.382 | 1.293 | 0.343 | 1.190 | 0.762 | 4.973 |
+
+  (h13 on the 3090 equals the 128-thread build of the block-size table, 0.672: `epoch_block` picks 128 there.)
+
+  Slower: rows hold 23.6 entries on average, so a third of the table's 256 bytes a node are padding read every
+  epoch, and the table (112 MB for kidney, 450 MB for kidney_x4) competes with the positions for L2. The shorter
+  chain did not make up for it. Even switched off, its branch cost 1-2 %.
+- **The coarsening's long runs summed on the host** (v20, `LONG_RUN` = 4,096 in `coarsen.cu`): runs of 4,096
+  entries or more go to the host, which adds them in the same order (about 1 ns an addition against 22 ns on the
+  L40S's slow float64), while the device sums the rest. Same bits. Initialization on the L40S (job 54837546, h8e64
+  against h13, two rounds): kidney 63-66 -> 55-59 ms, kidney_x4 279-296 -> 265-281 ms, lymph equal (25 ms).
+- **The initialization's host steps visit only the sampled nodes** (h17; `Sampled::nodes` and `each` in
+  `eca_umap.hpp`): the base case, the part anchors and the rotation's gather walked all n nodes to find the at most
+  16,384 sampled ones; the long runs' host sums copy 32,768 values at a time instead of allocating and zero-filling
+  one buffer as long as all of them. Same bits on both paths (CPU tests on the session node; GPU bits 6/6).
+  Initialization, h16 against h17, two rounds of two calls (jobs 54839234 L40S, 54839235 H100):
+
+  | | L40S lymph | L40S kidney | L40S kidney_x4 | H100 lymph | H100 kidney | H100 kidney_x4 |
+  |---|---|---|---|---|---|---|
+  | h16 | 25 ms | 55-59 ms | 264-282 ms | 29-32 ms | 59-69 ms | 288-299 ms |
+  | h17 | 24-25 ms | 53-56 ms | 255-270 ms | 29-30 ms | 57-61 ms | 276-290 ms |
+
+  About 4 % of the initialization, the main layout unchanged.
+- **Two Python threads on one GPU** (h17, A30 slice, `dbg/two.py` in the run dir): two calls started together at a
+  barrier, five fresh processes each from the kNN table and from a graph, gave what one call alone gives, bit for
+  bit; so did a second call after a first in one process. compute-sanitizer's initcheck and memcheck on a
+  2,000-node call: 0 errors. The first version of the test ran the threads in a new process and failed on the
+  gpu partition: Slurm sets its GPUs to exclusive-process mode (`--gpu_cmode`, default exclusive), and the pytest
+  process already held the GPU. On a 2080 Ti in that mode (job 54846569) the new process's first allocation
+  failed with "CUDA-capable device(s) is/are busy or unavailable" while pytest held the device. (Dev's A30 slices
+  stay in the default mode: MIG devices ignore `--gpu_cmode`.) The test now runs the threads in the pytest
+  process.
+- **A GPU the build has no code for.** The same job ran snapshot h17, built for sm_80 to sm_90 only, on the 2080 Ti
+  (sm_75): `gpu_info()` said it was usable, the first kernel launch failed, and every later call in the process
+  failed as "invalid device ordinal": CUB's first call caches the device count, and `cudaGetDeviceCount` returned
+  the launch's error, so the count stayed -1 (`cub/util_device.cuh`). Now `pool()` asks each device once, before
+  any launch, whether the build's kernels run there (`cudaFuncGetAttributes` on an empty kernel), and stops with
+  CUDA's reason ("no kernel image is available for execution on the device", or "busy or unavailable");
+  `gpu_info()` asks the same, so it is false on such a GPU. This matters more now that Pascal is not built.
+- **The register cap per GPU** (`__launch_bounds__` minimum 6 blocks of 256: 40 registers instead of 48, no
+  spills). Same bits. H100 (job 54807912): kidney 0.375 -> 0.346 s, lymph 0.080 -> 0.077, pbmc 0.057 -> 0.055, lung
+  equal. L40S (job 54834634): slower, kidney 0.361 -> 0.371, lymph 0.073 -> 0.075, kidney_x4 equal. With 64-thread
+  blocks the H100 is faster without the cap (0.331 against 0.346 s for the cap alone). Both together (job
+  54835823, kidney, two rounds): 64-thread blocks 0.330-0.331 s; with the cap at 24 blocks of 64 0.328-0.329 s;
+  128-thread blocks capped at 12 blocks 0.331-0.332 s, uncapped 0.336 s. Under 1 %: no per-GPU register cap.
+- **Rejected: renumbering the nodes for locality.** Measured before writing it. `perm_test.py` (run dir) relabels
+  the same kNN table three ways and times the main layout at 1200 epochs (L40S, job 54807856, seconds, second run):
+  as given, a random order, and the Morton order of the finished layout. The last is the best order any
+  renumbering could reach, since graph neighbours end up next to each other.
+
+  | data | as given | random | Morton of the result |
+  |---|---|---|---|
+  | lymph | 0.074 | 0.077 | 0.069 |
+  | kidney | 0.366 | 0.364 | 0.356 |
+  | kidney_x4 | 1.161 | 1.183 | 1.194 |
+
+  At most 7 % even with the order taken from the answer, and the 1.76M set gets slower. Most gathers are
+  negatives, uniform over all nodes or over a 200,000-node window of the projection order, so no numbering gives
+  them locality. Not worth the bits it would change.
+- **Outside the computation** (L40S, job 54810022; `device memory given back` is a new verbose line). Of a call
+  from the kNN table, besides `total (cuda)`:
+  - giving the pool's memory back when the call returns (`TrimPool`): kidney 17-18 ms, lymph 4 ms, lung 0. A build
+    that keeps the memory (as CuPy's and PyTorch's allocators do) saves exactly that and nothing else: the next
+    call's `total (cuda)` is the same, so getting the memory again costs nothing measurable. Not changed: whether
+    eca-umap may hold GPU memory between calls is the owner's decision.
+  - the Python side (checks, `_anchor`'s sample PCA): 13 ms for lymph and kidney (session node, GPU call stubbed),
+    about half `_finite` over the data and half `_anchor`. Rejected: a sum instead of the blockwise `isfinite`
+    (a finite sum means every value is finite). On a 438,842 x 50 float32 array (session node, best of 5): blockwise
+    `isfinite` 10.5 ms, float32 sum 9.3-11.2 ms, float64 sum 17.8 ms, min and max 15.1 ms.
+  - hoststeps.py's walls included reading the kNN table from its npz inside the timed call (about 30 ms for
+    kidney): fixed in the script. The tables above come from dev_test.py, which reads before timing.
 - **Rejected: 16-bit bucket keys for the hard negatives' sort** (2 + 4 bytes an element a pass instead of 4 + 4).
   On a dev A30 slice kidney's layout took 4.205 s against 4.188 s, both twice, with the same bits; CUB's 16-bit
   path is no faster there. Not measured on a full GPU.
@@ -1559,6 +1713,31 @@ which is not merged or released; run directory `$RUNS/eca-umap-20261203/gpu`.
   1.76M cells. At 200 epochs it is 3.9 to 12.2 times faster on the H100, and 14.8 times on the L40S at 1.76M.
   cuML's spectral initialization is most of its time on large data: on kidney_x4, 8.5 of its 9.9 s at 200.
 - Jobs 54803396 (H100: eca-umap, cuML 25.12 and 26.10), 54803741 (L40S, kidney_x4).
+
+### Against cuML on the L40S and the H100 (h17, same node each, seconds from the kNN table)
+
+Jobs 54847735 (L40S, sh04-11n09) and 54847740 (H100, sh04-01n01), `devjob.sh` with `SRC=snap/h17`: eca-umap's
+whole call from the kNN table (`dev_test.py`, 8 CPU threads for the host steps), then cuML 26.10 (`TOTAL_ONLY=1`)
+and cuML 25.12 (`prof_cuml.py`), best of 3 after warm-ups. eca-umap's layouts had the same bits on both GPUs.
+
+| GPU, data | cells | eca-umap 200 | cuML 25.12 200 | cuML 26.10 200 | eca-umap 1200 | cuML 25.12 1200 | cuML 26.10 1200 |
+|---|---|---|---|---|---|---|---|
+| L40S lung_zoom | 17,756 | 0.019 | 0.054 | 0.079 | 0.031 | 0.100 | 0.291 |
+| L40S pbmc_cross | 67,573 | 0.037 | 0.153 | 0.207 | 0.078 | 0.276 | 0.560 |
+| L40S lymph | 122,695 | 0.049 | 0.249 | 0.336 | 0.110 | 0.404 | 0.811 |
+| L40S pansci_kidney | 438,842 | 0.153 | 2.125 | 2.295 | 0.449 | 2.500 | 3.315 |
+| L40S kidney_x4 | 1,755,368 | 0.603 | 9.769 | 9.567 | 1.542 | 12.22 | 17.97 |
+| H100 lung_zoom | 17,756 | 0.020 | 0.080 | 0.105 | 0.034 | 0.096 | 0.328 |
+| H100 pbmc_cross | 67,573 | 0.039 | 0.168 | 0.212 | 0.082 | 0.265 | 0.726 |
+| H100 lymph | 122,695 | 0.050 | 0.273 | 0.365 | 0.109 | 0.439 | 0.983 |
+| H100 pansci_kidney | 438,842 | 0.134 | 1.954 | 2.088 | 0.407 | 2.441 | 3.137 |
+| H100 kidney_x4 | 1,755,368 | 0.538 | 7.015 | 7.394 | 1.476 | 12.96 | 10.84 |
+
+- Against the faster cuML at the same epochs: 2.9-16 times at 200, 2.8-7.9 times at 1200. At its default 1200
+  epochs eca-umap is faster than cuML at its default 200 on all five (kidney 0.449 against 2.125 s).
+- cuML's own times scatter: on the H100 kidney_x4 its deterministic mode (`random_state=0`) took 7.38 s at 1200
+  epochs against 12.96 s without it, and 26.10 beat 25.12 there only.
+- Against v17 (table above): eca-umap's kidney at 1200 on the H100 0.496 -> 0.407 s.
 
 ### The coarsening on the GPU
 

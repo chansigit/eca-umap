@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -404,6 +405,24 @@ def test_cuda_sizes(n):
     idx, dist = knn(X, min(15, n))
     Y = eca_umap.umap(X, knn_indices=idx, knn_dists=dist, device="cuda")
     assert Y.shape == (n, 2) and np.isfinite(Y).all()
+
+
+@cuda
+def test_cuda_two_threads_at_once():
+    # the call drops the GIL: two Python threads on the GPU at once get what one thread alone gets. In this process,
+    # not a fresh one: GPUs in exclusive-process mode (Sherlock's default) refuse a second process
+    X, _ = blobs(2000)
+    idx, dist = knn(X, 15)
+    one = eca_umap.umap(X, knn_indices=idx, knn_dists=dist, device="cuda")
+    go = threading.Barrier(2)
+
+    def run():
+        go.wait()
+        return eca_umap.umap(X, knn_indices=idx, knn_dists=dist, device="cuda")
+
+    with ThreadPoolExecutor(2) as ex:
+        res = [f.result() for f in [ex.submit(run) for _ in range(2)]]
+    assert all(np.array_equal(r, one, equal_nan=True) for r in res)
 
 
 @cuda

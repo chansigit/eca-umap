@@ -134,8 +134,8 @@ void report(const char* what, const Clock& since);
 
 void optimize_layout(const Csr& g, float* xy, const LayoutParams& p);
 
-// The same optimization on the GPU (src/cuda/layout.cu; a build without CUDA throws). gpu_info: the device's name,
-// or why there is none.
+// The same optimization on the GPU (src/cuda/layout.cu; a build without CUDA throws). gpu_available: whether
+// the current device runs this build's kernels; info: its name, or why not.
 void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p);
 bool gpu_available(std::string* info);
 
@@ -163,8 +163,16 @@ std::vector<float> recursive_init(const Csr& g, const float* anchor, const std::
 constexpr i64 BASE_THRESHOLD = 1024;
 struct Sampled {
     bool all = true;
-    std::vector<i64> pos;  // anchor row of node i, -1 if not sampled (empty when all)
+    std::vector<i64> pos;    // anchor row of node i, -1 if not sampled (empty when all)
+    std::vector<i64> nodes;  // the sampled nodes in ascending order (empty when all)
     i64 at(i64 i) const { return all ? i : pos[i]; }
+    // f(i) for each sampled node i in ascending order: what a loop over all nodes skipping the unsampled visits
+    template <class F> void each(i64 n, F f) const {
+        if (all)
+            for (i64 i = 0; i < n; ++i) f(i);
+        else
+            for (i64 i : nodes) f(i);
+    }
 };
 std::vector<float> base_case(const Csr& G, const std::vector<float>& D, const Sampled& S, int depth);
 void part_anchors(const i32* labels, i64 n, i64 parts, const std::vector<float>& D, const Sampled& S,
