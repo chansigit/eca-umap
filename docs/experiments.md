@@ -2156,6 +2156,28 @@ CORE_POWER.LVL0/1/2_TURBO_LICENSE, r0728, r1828, r2028):
 - Timing pitfall: since 0.1.1, kbench's epochs argument 0 means the initialization alone; it defaulted to 0, so a job
   without it timed no epochs (cancelled before it ran). Its default is now the library's (-1).
 
+## 0.1.2 against the gpu branch, as eca-rsi calls it (2026-12-06)
+
+Owner: are the local changes (50f5eec, 319c13e) faster than 0.1.2? `prof013/cmp_one.py`: the kNN table without
+the self column, int64 / float64 as `eca_neighbors.knn` returns it, `fuzzy_graph(fix_self_nn=True)`, then
+`umap(rep, graph=csr_matrix(G), min_dist=0.5, seed=0)` with the default epochs (1200), as eca-rsi dev's
+`cellgraph.graph` (7faaf7c) does; one process per run after an untimed warm-up, 0.1.2 (`snap/v012`, its wheel) and
+243f64c (`snap/h243`) interleaved, best of 3, pinned. Jobs 54933824 (Rome sh03-01n39, 16 CPUs) and 54933835
+(Skylake-SP sh02-07n02, 8 CPUs); `prof013/cmpjob.sh`, `cmpsumm.py`. Graph + umap seconds:
+
+| CPU | data | threads | 0.1.2 | 243f64c | change | graph alone |
+|---|---|---|---|---|---|---|
+| Rome 7502 | pbmc_cross | 4 / 16 | 4.998 / 1.510 | 5.007 / 1.509 | +0.2 / −0.1 % | 0.080 → 0.074 / 0.044 → 0.040 |
+| Rome 7502 | lymph | 4 / 16 | 9.293 / 2.682 | 9.306 / 2.689 | +0.1 / +0.3 % | 0.148 → 0.131 / 0.081 → 0.077 |
+| Rome 7502 | pansci_kidney | 4 / 16 | 37.17 / 11.98 | 37.06 / 11.73 | −0.3 / −2.1 % | 0.587 → 0.507 / 0.352 → 0.223 |
+| Skylake-SP 5118 | pbmc_cross | 4 / 8 | 7.642 / 4.143 | 7.177 / 4.104 | −6.1 / −0.9 % | 0.123 → 0.103 / 0.095 → 0.078 |
+| Skylake-SP 5118 | lymph | 4 / 8 | 15.78 / 8.573 | 14.33 / 7.940 | −9.2 / −7.4 % | 0.242 → 0.185 / 0.189 → 0.121 |
+| Skylake-SP 5118 | pansci_kidney | 4 / 8 | 69.14 / 37.42 | 58.41 / 31.46 | −15.5 / −15.9 % | 1.275 → 0.758 / 1.041 → 0.496 |
+
+Layouts identical bit for bit to 0.1.2's in all 12 cases (Skylake: 0.1.2 ran skx, 243f64c avx512). On Rome at the
+default epochs the gain is the graph only, inside the noise except kidney at 16 threads (−2 %); on Skylake-SP the
+generic AVX-512 kernel gives 6 to 16 % (kidney's epochs 36.4 → 31.0 s at 8 threads), pbmc_cross at 8 threads −1 %.
+
 ## Open
 
 - **Epochs by convergence per run.** The epochs a set needs do not follow its size (pbmc_T 100, ts_spleen 1200 at
