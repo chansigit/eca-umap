@@ -10,6 +10,7 @@
 #include <cub/iterator/counting_input_iterator.cuh>
 
 #include <algorithm>
+#include <cstdlib>
 #include <vector>
 
 #include "common.cuh"
@@ -189,26 +190,48 @@ __global__ void leftover_resolve_kernel(i64 m, const i32* list, i32* lab, const 
     if (fin[i] != -1) lab[i] = leftover_label(i, left, lab, fin);
 }
 
-// summed weights: one (part P, part Q) key per edge, sorted (stably: equal keys keep node order, then row order,
-// the CPU's order), then the sums of equal keys
-// the row holding entry e (rows of skewed lengths make per-row threads wait on the longest)
-__device__ __forceinline__ i64 row_of(const i64* ptr, i64 n, i64 e) {
-    i64 lo = 0, hi = n;  // ptr[lo] <= e < ptr[hi]
-    while (hi - lo > 1) {
-        const i64 mid = (lo + hi) >> 1;
-        if (ptr[mid] <= e) lo = mid;
-        else hi = mid;
+// summed weights: one (part P, part Q) key per edge, sorted stably (equal keys keep node order, then row order: the
+// CPU's order), then the sums of equal keys. A chunk is a range of parts [P0, P1): its nodes in part order (byp, a
+// stable sort of the labels: a part's nodes in node order) and their rows, eoff[j] the place of node byp[j]'s row.
+// Within one (P, Q) run that is node order and row order, as in one sort of every edge: the same sums, chunks or not.
+__global__ void byp_len_kernel(i64 n, const i32* byp, const i64* ptr, i64* len) {
+    const i64 j = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n) len[j] = ptr[byp[j] + 1] - ptr[byp[j]];
+}
+__global__ void label_count_kernel(i64 n, const i32* lab, int* cnt) {
+    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) atomicAdd(cnt + lab[i], 1);
+}
+__global__ void part_entries_kernel(i64 parts, const i64* pstart, const i64* eoff, i64* pent) {
+    const i64 P = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (P <= parts) pent[P] = eoff[pstart[P]];
+}
+template <class W>
+__global__ void pair_kernel(i64 j0, i64 j1, i64 e0, const i32* byp, const i64* eoff, const i64* ptr, const i32* idx,
+                            const W* w, const i32* lab, int qbits, u64* key, double* val) {
+    const i64 j = j0 + (((i64)blockIdx.x * blockDim.x + threadIdx.x) >> 5);  // a warp per node: contiguous stores
+    if (j >= j1) return;
+    const i32 i = byp[j];
+    const u64 P = (u64)lab[i] << qbits;
+    const i64 r = ptr[i], len = ptr[i + 1] - r, o = eoff[j] - e0;
+    for (i64 t = threadIdx.x & 31; t < len; t += 32) {
+        key[o + t] = P | (u64)lab[idx[r + t]];
+        val[o + t] = (double)w[r + t];
     }
-    return lo;
 }
 
-template <class W>
-__global__ void pair_kernel(i64 m, i64 n, const i64* ptr, const i32* idx, const W* w, const i32* lab, int qbits,
-                            u64* key, double* val) {
-    const i64 e = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= m) return;
-    key[e] = ((u64)lab[row_of(ptr, n, e)] << qbits) | (u64)lab[idx[e]];
-    val[e] = (double)w[e];
+// Entries per chunk of the summed weights: about a quarter of the free device memory, at most 4 GB (40 bytes an
+// entry: keys and values twice for the sort, run lengths and offsets) and at most 2^31 - 1 (cub's run-length
+// encoding counts in int). ECA_UMAP_CUDA_CHUNK (entries) sets it (tests: chunked against whole).
+inline i64 chunk_cap() {
+    if (const char* e = std::getenv("ECA_UMAP_CUDA_CHUNK")) return std::max<long long>(1, std::atoll(e));
+    size_t fr = 0, tot = 0;
+    CK(cudaMemGetInfo(&fr, &tot));
+    unsigned long long res = 0, used = 0;
+    CK(cudaMemPoolGetAttribute(pool(), cudaMemPoolAttrReservedMemCurrent, &res));
+    CK(cudaMemPoolGetAttribute(pool(), cudaMemPoolAttrUsedMemCurrent, &used));
+    const size_t budget = std::min<size_t>((fr + (size_t)(res - used)) / 4, (size_t)4 << 30);
+    return std::max<i64>((i64)1 << 20, std::min<i64>(INT_MAX, (i64)(budget / 40)));
 }
 
 // one run of equal keys summed in order from 0, as the CPU's acc[Q] += w: below the top level the weights are
@@ -349,8 +372,8 @@ struct DevCoarse {
     i64 propagated = 0, outliers = 0, random = 0;
 };
 
-// G: the level's layout graph; L: the summed weights of the level above (null at the top level).
-DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed) {
+// G: the level's layout graph; L: the summed weights of the level above (null at the top level), freed once used.
+DevCoarse gpu_coarsen_dev(const DevCsr& G, DevCsrD* L, i64 parts, u64 seed) {
     const i64 n = G.n;
     DevCoarse C;
     C.parts = parts;
@@ -360,7 +383,7 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed
         Dev<u32> deg(n), deg2(n);
         degree_kernel<<<blocks(n), TPB>>>(n, G.ptr.p, G.w.p, deg.p, iota.p);
         cub_call([&](void* t, size_t& b) {
-            return cub::DeviceRadixSort::SortPairs(t, b, deg.p, deg2.p, iota.p, ord.p, (int)n);
+            return cub::DeviceRadixSort::SortPairs(t, b, deg.p, deg2.p, iota.p, ord.p, n);
         });
     }
     CK(cudaMemset(lab.p, 0xff, n * sizeof(i32)));
@@ -433,71 +456,161 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed
         }
     }
 
-    // summed weights S = R^T W R
+    // summed weights S = R^T W R, a chunk of parts at a time
     const int qbits = nbits(parts);
     {
+        // the rows summed: G's (top) or the level above's sums
+        const i64* sptr = top ? G.ptr.p : L->ptr.p;
+        const i32* sidx = top ? G.idx.p : L->idx.p;
         const i64 m = top ? G.nnz : L->nnz;
-        Dev<u64> key(m), key2(m);
-        Dev<double> val(m), val2(m);
-        if (top) pair_kernel<<<blocks(m), TPB>>>(m, n, G.ptr.p, G.idx.p, G.w.p, lab.p, qbits, key.p, val.p);
-        else pair_kernel<<<blocks(m), TPB>>>(m, n, L->ptr.p, L->idx.p, L->w.p, lab.p, qbits, key.p, val.p);
-        cub_call([&](void* t, size_t& b) {
-            return cub::DeviceRadixSort::SortPairs(t, b, key.p, key2.p, val.p, val2.p, (int)m, 0, 2 * qbits);
-        });
-        Dev<int> nrun(1), rlen(m), roff(m);
-        cub_call([&](void* t, size_t& b) {
-            return cub::DeviceRunLengthEncode::Encode(t, b, key2.p, key.p, rlen.p, nrun.p, (int)m);
-        });
-        int ns = 0;
-        nrun.to_host(&ns, 1);
-        cub_call([&](void* t, size_t& b) { return cub::DeviceScan::ExclusiveSum(t, b, rlen.p, roff.p, ns); });
-        // the long runs are summed on the host first, their values brought over a chunk at a time into one small
-        // buffer (a buffer for all of them, 6 MB on kidney's level 1, cost 2 ms of page faults); then the device
-        // sums the others
-        Dev<int> lid(ns), nl(1);
-        cub_call([&](void* t, size_t& b) {
-            return cub::DeviceSelect::If(t, b, cub::CountingInputIterator<int>(0), lid.p, nl.p, ns,
-                                         IsLongRun{rlen.p});
-        });
-        int nlong = 0;
-        nl.to_host(&nlong, 1);
-        std::vector<double> ls(nlong);
-        if (nlong) {
-            std::vector<int> lo(nlong), ll(nlong);
-            Dev<int> loff(nlong), llen(nlong);
-            gather_runs_kernel<<<blocks(nlong), TPB>>>(nlong, lid.p, roff.p, rlen.p, loff.p, llen.p);
-            loff.to_host(lo.data(), nlong);
-            llen.to_host(ll.data(), nlong);
-            constexpr int CH = 32768;
-            std::vector<double> buf(CH);
-            for (int j = 0; j < nlong; ++j) {
-                double s = 0.0;
-                for (int k0 = 0; k0 < ll[j]; k0 += CH) {
-                    const int c = std::min(CH, ll[j] - k0);
-                    CK(cudaMemcpy(buf.data(), val2.p + lo[j] + k0, c * sizeof(double), cudaMemcpyDeviceToHost));
-                    for (int k = 0; k < c; ++k) s += buf[k];
-                }
-                ls[j] = s;
+        Dev<i32> byp(n);
+        {
+            Dev<i32> lab2(n);  // iota holds 0 .. n - 1 (unlabelled_kernel)
+            cub_call([&](void* t, size_t& b) {
+                return cub::DeviceRadixSort::SortPairs(t, b, (const u32*)lab.p, (u32*)lab2.p, iota.p, byp.p, n, 0,
+                                                       qbits);
+            });
+        }
+        Dev<i64> eoff(n + 1), pstart(parts + 1);
+        {
+            Dev<i64> len(n);
+            byp_len_kernel<<<blocks(n), TPB>>>(n, byp.p, sptr, len.p);
+            offsets64(len.p, eoff.p, n);
+            Dev<int> pc(parts);
+            CK(cudaMemset(pc.p, 0, parts * sizeof(int)));
+            label_count_kernel<<<blocks(n), TPB>>>(n, lab.p, pc.p);
+            offsets64(pc.p, pstart.p, parts);
+        }
+        // the chunks: ranges of parts of at most cap entries (one part more if a part alone is above it)
+        const i64 cap = chunk_cap();
+        std::vector<i64> pb{0};  // chunk boundaries, in parts
+        if (m <= cap) {
+            pb.push_back(parts);
+        } else {
+            std::vector<i64> pent(parts + 1);
+            {
+                Dev<i64> d(parts + 1);
+                part_entries_kernel<<<blocks(parts + 1), TPB>>>(parts, pstart.p, eoff.p, d.p);
+                d.to_host(pent.data(), parts + 1);
+            }
+            for (i64 P0 = 0; P0 < parts;) {
+                i64 P1 = (i64)(std::upper_bound(pent.begin() + P0 + 1, pent.end(), pent[P0] + cap) - pent.begin()) - 1;
+                if (P1 <= P0) P1 = P0 + 1;
+                if (pent[P1] - pent[P0] > INT_MAX)
+                    throw std::overflow_error("eca-umap CUDA: a part of " + std::to_string(pent[P1] - pent[P0]) +
+                                              " entries, above 2^31 - 1");
+                pb.push_back(P1);
+                P0 = P1;
             }
         }
-        run_sum_kernel<<<blocks(ns), TPB>>>(ns, roff.p, rlen.p, val2.p, val.p);
-        if (nlong) {
-            Dev<double> dls(ls.data(), nlong);
-            put_runs_kernel<<<blocks(nlong), TPB>>>(nlong, lid.p, dls.p, val.p);
+        auto at = [](const Dev<i64>& d, i64 k) {
+            i64 v = 0;
+            CK(cudaMemcpy(&v, d.p + k, sizeof(i64), cudaMemcpyDeviceToHost));
+            return v;
+        };
+        i64 mc_max = 0;
+        std::vector<i64> jb(pb.size()), eb(pb.size());  // node and entry boundaries of the chunks
+        for (size_t c = 0; c < pb.size(); ++c) {
+            jb[c] = c + 1 == pb.size() ? n : at(pstart, pb[c]);
+            eb[c] = c + 1 == pb.size() ? m : at(eoff, jb[c]);
+            if (c) mc_max = std::max(mc_max, eb[c] - eb[c - 1]);
         }
-        C.S.n = parts;
-        C.S.nnz = ns;
-        C.S.ptr = Dev<i64>(parts + 1);
-        C.S.idx = Dev<i32>(ns);
-        C.S.w = Dev<double>(ns);
-        CK(cudaMemcpy(C.S.w.p, val.p, ns * sizeof(double), cudaMemcpyDeviceToDevice));
+        pstart = Dev<i64>();
+        Dev<u64> key(mc_max), key2(mc_max);
+        Dev<double> val(mc_max), val2(mc_max);
+        Dev<int> nrun(1), rlen(mc_max), roff(mc_max), nl(1);
         Dev<int> rowcnt(parts);
         CK(cudaMemset(rowcnt.p, 0, parts * sizeof(int)));
-        split_kernel<<<blocks(ns), TPB>>>(ns, key.p, qbits, C.S.idx.p, rowcnt.p);
-        CK(cudaMemset(C.S.ptr.p, 0, sizeof(i64)));
-        cub_call([&](void* t, size_t& b) {
-            return cub::DeviceScan::InclusiveSum(t, b, rowcnt.p, C.S.ptr.p + 1, (int)parts);
-        });
+        const bool one = pb.size() == 2;
+        std::vector<Dev<i32>> cidx;
+        std::vector<Dev<double>> cw;
+        i64 ns_all = 0;
+        for (size_t c = 0; c + 1 < pb.size(); ++c) {
+            const i64 j0 = jb[c], j1 = jb[c + 1], e0 = eb[c], mc = eb[c + 1] - e0;
+            if (top) pair_kernel<<<blocks(32 * (j1 - j0)), TPB>>>(j0, j1, e0, byp.p, eoff.p, sptr, sidx, G.w.p, lab.p,
+                                                                 qbits, key.p, val.p);
+            else pair_kernel<<<blocks(32 * (j1 - j0)), TPB>>>(j0, j1, e0, byp.p, eoff.p, sptr, sidx, L->w.p, lab.p,
+                                                             qbits, key.p, val.p);
+            cub::DoubleBuffer<u64> kb(key.p, key2.p);
+            cub::DoubleBuffer<double> vb(val.p, val2.p);
+            cub_call([&](void* t, size_t& b) {
+                return cub::DeviceRadixSort::SortPairs(t, b, kb, vb, mc, 0, 2 * qbits);
+            });
+            const u64* sk = kb.Current();
+            u64* uk = kb.Alternate();
+            const double* sv = vb.Current();
+            double* sums = vb.Alternate();
+            cub_call([&](void* t, size_t& b) {
+                return cub::DeviceRunLengthEncode::Encode(t, b, sk, uk, rlen.p, nrun.p, (int)mc);
+            });
+            int ns = 0;
+            nrun.to_host(&ns, 1);
+            cub_call([&](void* t, size_t& b) { return cub::DeviceScan::ExclusiveSum(t, b, rlen.p, roff.p, ns); });
+            // the long runs are summed on the host first, their values brought over a chunk at a time into one small
+            // buffer (a buffer for all of them, 6 MB on kidney's level 1, cost 2 ms of page faults); then the device
+            // sums the others
+            Dev<int> lid(ns);
+            cub_call([&](void* t, size_t& b) {
+                return cub::DeviceSelect::If(t, b, cub::CountingInputIterator<int>(0), lid.p, nl.p, ns,
+                                             IsLongRun{rlen.p});
+            });
+            int nlong = 0;
+            nl.to_host(&nlong, 1);
+            std::vector<double> ls(nlong);
+            if (nlong) {
+                std::vector<int> lo(nlong), ll(nlong);
+                Dev<int> loff(nlong), llen(nlong);
+                gather_runs_kernel<<<blocks(nlong), TPB>>>(nlong, lid.p, roff.p, rlen.p, loff.p, llen.p);
+                loff.to_host(lo.data(), nlong);
+                llen.to_host(ll.data(), nlong);
+                constexpr int CH = 32768;
+                std::vector<double> buf(CH);
+                for (int j = 0; j < nlong; ++j) {
+                    double s = 0.0;
+                    for (int k0 = 0; k0 < ll[j]; k0 += CH) {
+                        const int cc = std::min(CH, ll[j] - k0);
+                        CK(cudaMemcpy(buf.data(), sv + lo[j] + k0, cc * sizeof(double), cudaMemcpyDeviceToHost));
+                        for (int k = 0; k < cc; ++k) s += buf[k];
+                    }
+                    ls[j] = s;
+                }
+            }
+            run_sum_kernel<<<blocks(ns), TPB>>>(ns, roff.p, rlen.p, sv, sums);
+            if (nlong) {
+                Dev<double> dls(ls.data(), nlong);
+                put_runs_kernel<<<blocks(nlong), TPB>>>(nlong, lid.p, dls.p, sums);
+            }
+            Dev<i32> ci(ns);
+            Dev<double> cv(ns);
+            CK(cudaMemcpy(cv.p, sums, ns * sizeof(double), cudaMemcpyDeviceToDevice));
+            split_kernel<<<blocks(ns), TPB>>>(ns, uk, qbits, ci.p, rowcnt.p);
+            cidx.push_back(std::move(ci));
+            cw.push_back(std::move(cv));
+            ns_all += ns;
+        }
+        key = Dev<u64>(); key2 = Dev<u64>(); val = Dev<double>(); val2 = Dev<double>();
+        rlen = Dev<int>(); roff = Dev<int>(); byp = Dev<i32>(); eoff = Dev<i64>();
+        if (!top) *L = DevCsrD();  // the level above's sums are not needed any more
+        C.S.n = parts;
+        C.S.nnz = ns_all;
+        C.S.ptr = Dev<i64>(parts + 1);
+        offsets64(rowcnt.p, C.S.ptr.p, parts);
+        if (one) {
+            C.S.idx = std::move(cidx[0]);
+            C.S.w = std::move(cw[0]);
+        } else {
+            C.S.idx = Dev<i32>(ns_all);
+            C.S.w = Dev<double>(ns_all);
+            i64 o = 0;
+            for (size_t c = 0; c < cidx.size(); ++c) {
+                const i64 k = (i64)cidx[c].n;
+                CK(cudaMemcpy(C.S.idx.p + o, cidx[c].p, k * sizeof(i32), cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(C.S.w.p + o, cw[c].p, k * sizeof(double), cudaMemcpyDeviceToDevice));
+                cidx[c] = Dev<i32>();
+                cw[c] = Dev<double>();
+                o += k;
+            }
+        }
     }
     // transition graph
     {
@@ -506,10 +619,7 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, const DevCsrD* L, i64 parts, u64 seed
         trans_count_kernel<<<blocks(parts), TPB>>>(parts, C.S.ptr.p, C.S.idx.p, C.S.w.p, inv.p, tc.p);
         C.T.n = parts;
         C.T.ptr = Dev<i64>(parts + 1);
-        CK(cudaMemset(C.T.ptr.p, 0, sizeof(i64)));
-        cub_call([&](void* t, size_t& b) {
-            return cub::DeviceScan::InclusiveSum(t, b, tc.p, C.T.ptr.p + 1, (int)parts);
-        });
+        offsets64(tc.p, C.T.ptr.p, parts);
         CK(cudaMemcpy(&C.T.nnz, C.T.ptr.p + parts, sizeof(i64), cudaMemcpyDeviceToHost));
         C.T.idx = Dev<i32>(C.T.nnz);
         C.T.w = Dev<float>(C.T.nnz);

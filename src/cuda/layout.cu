@@ -650,9 +650,9 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     Dev<float> d_wmax(1);
     {
         size_t tb = 0;
-        CK(cub::DeviceReduce::Max(nullptr, tb, g.w.p, d_wmax.p, (int)nnz));
+        CK(cub::DeviceReduce::Max(nullptr, tb, g.w.p, d_wmax.p, nnz));
         Dev<char> tmp(tb);
-        CK(cub::DeviceReduce::Max(tmp.p, tb, g.w.p, d_wmax.p, (int)nnz));
+        CK(cub::DeviceReduce::Max(tmp.p, tb, g.w.p, d_wmax.p, nnz));
     }
     ratio_kernel<<<blocks(nnz), TPB>>>(nnz, g.idx.p, g.w.p, d_wmax.p, d_er.p);
     // ECA_UMAP_CUDA_LANES = 8, 16 or 32 lanes per node, ECA_UMAP_CUDA_UNROLL = 1 or 2 rounds per step (experiments;
@@ -739,9 +739,9 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
         Dev<int> flag(n), pos(n);
         heavy_flag_kernel<<<blocks(n), TPB>>>(n, g.ptr.p, HEAVY, flag.p);
         size_t tb = 0;
-        CK(cub::DeviceScan::ExclusiveSum(nullptr, tb, flag.p, pos.p, (int)n));
+        CK(cub::DeviceScan::ExclusiveSum(nullptr, tb, flag.p, pos.p, n));
         Dev<char> tmp(std::max<size_t>(tb, 1));
-        CK(cub::DeviceScan::ExclusiveSum(tmp.p, tb, flag.p, pos.p, (int)n));
+        CK(cub::DeviceScan::ExclusiveSum(tmp.p, tb, flag.p, pos.p, n));
         int last[2];
         CK(cudaMemcpy(&last[0], pos.p + n - 1, sizeof(int), cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(&last[1], flag.p + n - 1, sizeof(int), cudaMemcpyDeviceToHost));

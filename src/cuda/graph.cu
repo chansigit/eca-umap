@@ -1,10 +1,10 @@
 // The fuzzy graph of a kNN table on the GPU (graph.cpp's fuzzy_graph): per-row bandwidths by bisection in float64
-// and memberships, one thread per row; then the fuzzy union A + A^T - A*A^T by sorting the entries of A and A^T
-// together by (row, column): a pair of equal keys is an edge present both ways. Same arithmetic as the CPU (exp in
-// float64 rounded to float32 for the memberships, no fused multiply-adds in the union), so the same graph.
+// and memberships, one thread per row, the table uploaded a block of rows at a time; then the fuzzy union
+// A + A^T - A*A^T row by row: A^T's rows from a stable sort of A's entries by column, each row of A merged with the
+// same row of A^T. Same arithmetic as the CPU (exp in float64 rounded to float32 for the memberships, no fused
+// multiply-adds in the union), so the same graph.
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
-#include <cub/device/device_select.cuh>
 
 #include <cfloat>
 #include <climits>
@@ -19,15 +19,17 @@ namespace {
 // the smallest such row in *err (graph.cpp's rule). The checks the host makes before the CPU's graph (_knn_table)
 // are made here, so the table is not scanned on the host: *bad gets bit 1 for an index outside [-1, n), 2 for a
 // distance that is not finite, 4 for a negative one. ki: int32 or int64, as given.
+// ki and kd hold rows r0 .. r0 + nb - 1 of the table.
 template <class T>
-__global__ void membership_kernel(i64 n, int k, bool fix_self, const T* __restrict__ ki,
+__global__ void membership_kernel(i64 r0, i64 nb, i64 n, int k, bool fix_self, const T* __restrict__ ki,
                                   const float* __restrict__ kd, double target, i32* a_idx, float* a_w, int* a_len,
                                   int* err, int* bad) {
-    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
+    const i64 l = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (l >= nb) return;
+    const i64 i = r0 + l;
     const int K = k + (fix_self ? 1 : 0);
-    auto col = [&](int j) -> i64 { return fix_self ? (j == 0 ? i : (i64)ki[i * k + j - 1]) : (i64)ki[i * k + j]; };
-    auto dist = [&](int j) -> float { return fix_self ? (j == 0 ? 0.0f : kd[i * k + j - 1]) : kd[i * k + j]; };
+    auto col = [&](int j) -> i64 { return fix_self ? (j == 0 ? i : (i64)ki[l * k + j - 1]) : (i64)ki[l * k + j]; };
+    auto dist = [&](int j) -> float { return fix_self ? (j == 0 ? 0.0f : kd[l * k + j - 1]) : kd[l * k + j]; };
     {
         int b = 0;
         for (int j = 0; j < K; ++j) {
@@ -127,41 +129,76 @@ __global__ void membership_kernel(i64 n, int k, bool fix_self, const T* __restri
     a_len[i] = len;
 }
 
-// The entries of A as keys (row << 32 | col) and of A^T (col << 32 | row), A's at off[i], A^T's at m + off[i]; a
-// warp per row, so a warp's stores are contiguous (a thread per row: 7.2 ms for kidney on a 2080 Ti)
-__global__ void keys_kernel(i64 n, int K, const i32* a_idx, const float* a_w, const int* a_len, const i64* off, i64 m,
-                            u64* key, float* val) {
-    const i64 i = ((i64)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+// A's entries in row order as (column, row): sorted stably by column they are the rows of A^T, each in row order
+__global__ void colrow_kernel(i64 n, int K, const i32* a_idx, const int* a_len, const i64* off, u32* col, u32* row) {
+    const i64 i = ((i64)blockIdx.x * blockDim.x + threadIdx.x) >> 5;  // a warp per row: contiguous stores
     if (i >= n) return;
     const i64 o = off[i];
     const int len = a_len[i];
     for (int t = threadIdx.x & 31; t < len; t += 32) {
-        const u64 c = (u64)(u32)a_idx[i * K + t];
-        key[o + t] = ((u64)i << 32) | c;
-        key[m + o + t] = (c << 32) | (u64)i;
-        val[o + t] = val[m + o + t] = a_w[i * K + t];
+        col[o + t] = (u32)a_idx[i * K + t];
+        row[o + t] = (u32)i;
     }
 }
 
-// After the sort: the first entry of each key, with the union of the pair when the key is there twice
-__global__ void union_kernel(i64 N, const u64* key, const float* val, char* first, float* wout, int* rowcnt) {
-    const i64 p = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (p >= N) return;
-    const bool f = p == 0 || key[p] != key[p - 1];
-    first[p] = f;
-    if (!f) return;
-    float w = val[p];
-    if (p + 1 < N && key[p + 1] == key[p]) {
-        const float l = val[p], r = val[p + 1];
-        w = __fsub_rn(__fadd_rn(l, r), __fmul_rn(l, r));
-    }
-    wout[p] = w;
-    atomicAdd(rowcnt + (key[p] >> 32), 1);
+__global__ void colcount_kernel(i64 n, int K, const i32* a_idx, const int* a_len, int* cnt) {
+    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    for (int t = 0; t < a_len[i]; ++t) atomicAdd(cnt + a_idx[i * K + t], 1);
 }
 
-__global__ void cols_kernel(i64 N, const u64* key, i32* idx) {
-    const i64 p = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (p < N) idx[p] = (i32)(key[p] & 0xffffffffULL);
+// A[c][i]: c's row holds i (it is an entry of A^T's row i), sorted by column
+__device__ __forceinline__ float a_at(int K, const i32* a_idx, const float* a_w, const int* a_len, i64 c, i32 i) {
+    const i32* r = a_idx + c * K;
+    int lo = 0, hi = a_len[c];
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (r[mid] < i) lo = mid + 1;
+        else hi = mid;
+    }
+    return a_w[c * K + lo];
+}
+
+// Row i of the union: A's row i (a_idx, sorted) merged with A^T's (tr[tp[i] ..], sorted); an entry in both is
+// l + r - l*r with l = A[i][c], r = A[c][i]. WRITE false: the row's length into cnt; true: the row into idx/w at ptr[i].
+template <bool WRITE>
+__global__ void union_kernel(i64 n, int K, const i32* a_idx, const float* a_w, const int* a_len, const i64* tp,
+                             const u32* tr, int* cnt, const i64* ptr, i32* idx, float* w) {
+    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const i32* ra = a_idx + i * K;
+    const float* wa = a_w + i * K;
+    const int la = a_len[i];
+    const i64 t0 = tp[i], t1 = tp[i + 1];
+    int x = 0;
+    i64 y = t0, o = WRITE ? ptr[i] : 0;
+    int c = 0;
+    while (x < la || y < t1) {
+        const i32 ca = x < la ? ra[x] : INT_MAX;
+        const i32 ct = y < t1 ? (i32)tr[y] : INT_MAX;
+        if (WRITE) {
+            float v;
+            i32 col;
+            if (ca == ct) {
+                const float l = wa[x], r = a_at(K, a_idx, a_w, a_len, ct, (i32)i);
+                v = __fsub_rn(__fadd_rn(l, r), __fmul_rn(l, r));
+                col = ca;
+            } else if (ca < ct) {
+                v = wa[x];
+                col = ca;
+            } else {
+                v = a_at(K, a_idx, a_w, a_len, ct, (i32)i);
+                col = ct;
+            }
+            idx[o] = col;
+            w[o] = v;
+            ++o;
+        }
+        ++c;
+        if (ca <= ct) ++x;
+        if (ct <= ca) ++y;
+    }
+    if (!WRITE) cnt[i] = c;
 }
 
 int bits_for(i64 n) {
@@ -172,19 +209,27 @@ int bits_for(i64 n) {
 
 }  // namespace
 
-// The graph of a kNN table already on the device (ki: n x k int32 or int64, kd: n x k float32).
+// The graph of a kNN table on the host (int32 or int64 indices, float32 distances), uploaded TABLE_ROWS rows at a
+// time: the whole table on the device took 180 bytes a node at 15 int64 neighbours (18 GB at 10^8 nodes).
+constexpr i64 TABLE_ROWS = 1 << 20;
 template <class T>
-DevCsr gpu_fuzzy_graph_dev(i64 n, int k, const T* ki, const float* kd, bool fix_self) {
+void memberships(i64 n, int k, const T* ki, const float* kd, bool fix_self, i32* a_idx, float* a_w, int* a_len) {
     const int K = k + (fix_self ? 1 : 0);
-    Dev<i32> a_idx((size_t)n * K);
-    Dev<float> a_w((size_t)n * K);
-    Dev<int> a_len(n), err(2);  // err[0]: the first row naming a neighbour twice, err[1]: membership_kernel's bad
+    Dev<int> err(2);  // err[0]: the first row naming a neighbour twice, err[1]: membership_kernel's bad
     {
         const int none[2] = {INT_MAX, 0};
         CK(cudaMemcpy(err.p, none, sizeof(none), cudaMemcpyHostToDevice));
     }
-    membership_kernel<<<blocks(n), TPB>>>(n, k, fix_self, ki, kd, std::log2((double)K), a_idx.p, a_w.p, a_len.p,
-                                          err.p, err.p + 1);
+    const i64 rows = std::min(n, TABLE_ROWS);
+    Dev<T> dki((size_t)rows * k);
+    Dev<float> dkd((size_t)rows * k);
+    for (i64 r0 = 0; r0 < n; r0 += rows) {
+        const i64 nb = std::min(rows, n - r0);
+        CK(cudaMemcpy(dki.p, ki + r0 * k, (size_t)nb * k * sizeof(T), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dkd.p, kd + r0 * k, (size_t)nb * k * sizeof(float), cudaMemcpyHostToDevice));
+        membership_kernel<<<blocks(nb), TPB>>>(r0, nb, n, k, fix_self, dki.p, dkd.p, std::log2((double)K), a_idx, a_w,
+                                               a_len, err.p, err.p + 1);
+    }
     int ev[2];
     err.to_host(ev, 2);
     // in _knn_table's order, with its words
@@ -194,67 +239,57 @@ DevCsr gpu_fuzzy_graph_dev(i64 n, int k, const T* ki, const float* kd, bool fix_
     const int e = ev[0];
     if (e != INT_MAX)
         throw std::invalid_argument("eca-umap: knn_indices row " + std::to_string(e) + " names the same neighbour twice");
-    // offsets of each row's entries
-    Dev<i64> off(n + 1);
-    CK(cudaMemset(off.p, 0, sizeof(i64)));
-    {
-        size_t tb = 0;
-        CK(cub::DeviceScan::InclusiveSum(nullptr, tb, a_len.p, off.p + 1, (int)n));
-        Dev<char> tmp(tb);
-        CK(cub::DeviceScan::InclusiveSum(tmp.p, tb, a_len.p, off.p + 1, (int)n));
-    }
+}
+
+DevCsr gpu_fuzzy_graph_up(i64 n, int k, const void* knn_idx, bool idx32, const float* knn_dist, bool fix_self) {
+    const int K = k + (fix_self ? 1 : 0);
+    Dev<i32> a_idx((size_t)n * K);
+    Dev<float> a_w((size_t)n * K);
+    Dev<int> a_len(n);
+    if (idx32) memberships(n, k, (const i32*)knn_idx, knn_dist, fix_self, a_idx.p, a_w.p, a_len.p);
+    else memberships(n, k, (const i64*)knn_idx, knn_dist, fix_self, a_idx.p, a_w.p, a_len.p);
+    // A^T: A's entries (column, row) in row order, sorted stably by column
+    Dev<i64> tp(n + 1);
     i64 m = 0;
-    CK(cudaMemcpy(&m, off.p + n, sizeof(i64), cudaMemcpyDeviceToHost));
-    const i64 N = 2 * m;
-    check_entries(N);  // before the union, both directions of every entry
-    Dev<u64> key(N), key2(N);
-    Dev<float> val(N), val2(N);
-    keys_kernel<<<blocks(32 * n), TPB>>>(n, K, a_idx.p, a_w.p, a_len.p, off.p, m, key.p, val.p);
     {
-        size_t tb = 0;
-        const int end_bit = 32 + bits_for(n);
-        CK(cub::DeviceRadixSort::SortPairs(nullptr, tb, key.p, key2.p, val.p, val2.p, (int)N, 0, end_bit));
-        Dev<char> tmp(tb);
-        CK(cub::DeviceRadixSort::SortPairs(tmp.p, tb, key.p, key2.p, val.p, val2.p, (int)N, 0, end_bit));
+        Dev<int> cnt(n);
+        CK(cudaMemset(cnt.p, 0, n * sizeof(int)));
+        colcount_kernel<<<blocks(n), TPB>>>(n, K, a_idx.p, a_len.p, cnt.p);
+        offsets64(cnt.p, tp.p, n);
+        CK(cudaMemcpy(&m, tp.p + n, sizeof(i64), cudaMemcpyDeviceToHost));
     }
-    Dev<char> first(N);
-    Dev<int> rowcnt(n);
-    CK(cudaMemset(rowcnt.p, 0, n * sizeof(int)));
-    union_kernel<<<blocks(N), TPB>>>(N, key2.p, val2.p, first.p, val.p, rowcnt.p);
+    Dev<u32> tr;
+    {
+        Dev<i64> off(n + 1);
+        offsets64(a_len.p, off.p, n);
+        Dev<u32> col(m), col2(m), row(m), row2(m);
+        colrow_kernel<<<blocks(32 * n), TPB>>>(n, K, a_idx.p, a_len.p, off.p, col.p, row.p);
+        off = Dev<i64>();
+        cub::DoubleBuffer<u32> kb(col.p, col2.p), vb(row.p, row2.p);
+        size_t tb = 0;
+        CK(cub::DeviceRadixSort::SortPairs(nullptr, tb, kb, vb, m, 0, bits_for(n)));
+        {
+            Dev<char> tmp(std::max<size_t>(tb, 1));
+            CK(cub::DeviceRadixSort::SortPairs(tmp.p, tb, kb, vb, m, 0, bits_for(n)));
+        }
+        tr = std::move(vb.selector ? row2 : row);  // the sorted rows; the keys are tp's
+    }
     DevCsr g;
     g.n = n;
     g.ptr = Dev<i64>(n + 1);
-    CK(cudaMemset(g.ptr.p, 0, sizeof(i64)));
-    Dev<int> nsel(1);
     {
-        size_t tb = 0, tb2 = 0;
-        CK(cub::DeviceScan::InclusiveSum(nullptr, tb, rowcnt.p, g.ptr.p + 1, (int)n));
-        CK(cub::DeviceSelect::Flagged(nullptr, tb2, key2.p, first.p, key.p, nsel.p, (int)N));
-        Dev<char> tmp(std::max(tb, tb2));
-        CK(cub::DeviceScan::InclusiveSum(tmp.p, tb, rowcnt.p, g.ptr.p + 1, (int)n));
-        CK(cub::DeviceSelect::Flagged(tmp.p, tb2, key2.p, first.p, key.p, nsel.p, (int)N));
-        CK(cub::DeviceSelect::Flagged(tmp.p, tb2, val.p, first.p, val2.p, nsel.p, (int)N));
+        Dev<int> cnt(n);
+        union_kernel<false><<<blocks(n), TPB>>>(n, K, a_idx.p, a_w.p, a_len.p, tp.p, tr.p, cnt.p, nullptr, nullptr,
+                                                nullptr);
+        offsets64(cnt.p, g.ptr.p, n);
     }
-    int nnz = 0;
-    nsel.to_host(&nnz, 1);
-    g.nnz = nnz;
-    g.idx = Dev<i32>(nnz);
-    g.w = Dev<float>(nnz);
-    cols_kernel<<<blocks(nnz), TPB>>>(nnz, key.p, g.idx.p);
-    CK(cudaMemcpy(g.w.p, val2.p, nnz * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpy(&g.nnz, g.ptr.p + n, sizeof(i64), cudaMemcpyDeviceToHost));
+    g.idx = Dev<i32>(g.nnz);
+    g.w = Dev<float>(g.nnz);
+    union_kernel<true><<<blocks(n), TPB>>>(n, K, a_idx.p, a_w.p, a_len.p, tp.p, tr.p, nullptr, g.ptr.p, g.idx.p,
+                                           g.w.p);
     CK(cudaGetLastError());
     return g;
-}
-
-// The table goes up as given, int32 (idx32) or int64: the host neither widens nor scans it
-DevCsr gpu_fuzzy_graph_up(i64 n, int k, const void* knn_idx, bool idx32, const float* knn_dist, bool fix_self) {
-    Dev<float> kd(knn_dist, (size_t)n * k);
-    if (idx32) {
-        Dev<i32> ki((const i32*)knn_idx, (size_t)n * k);
-        return gpu_fuzzy_graph_dev(n, k, ki.p, kd.p, fix_self);
-    }
-    Dev<i64> ki((const i64*)knn_idx, (size_t)n * k);
-    return gpu_fuzzy_graph_dev(n, k, ki.p, kd.p, fix_self);
 }
 
 Csr gpu_fuzzy_graph(i64 n, int k, const void* knn_idx, bool idx32, const float* knn_dist, bool fix_self) {

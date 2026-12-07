@@ -96,11 +96,11 @@ void scale_start_dev(float* xy, i64 n, const UmapParams& p) {
     Dev<float> c(2 * n), s(n);
     column_kernel<<<blocks(n), TPB>>>(n, d.p, c.p, c.p + n);
     size_t tb = 0;
-    CK(cub::DeviceRadixSort::SortKeys(nullptr, tb, c.p, s.p, (int)n));
+    CK(cub::DeviceRadixSort::SortKeys(nullptr, tb, c.p, s.p, n));
     Dev<char> tmp(std::max<size_t>(tb, 1));
     double sp[2];
     for (int a = 0; a < 2; ++a) {
-        CK(cub::DeviceRadixSort::SortKeys(tmp.p, tb, c.p + a * n, s.p, (int)n));
+        CK(cub::DeviceRadixSort::SortKeys(tmp.p, tb, c.p + a * n, s.p, n));
         auto q = [&](double qq) {
             const i64 lo = quantile_rank(qq, n);
             float v[2];
@@ -123,13 +123,7 @@ DevCsr prune_dev(const DevCsr& f, float thr, std::vector<char>& isolated) {
     DevCsr g;
     g.n = n;
     g.ptr = Dev<i64>(n + 1);
-    CK(cudaMemset(g.ptr.p, 0, sizeof(i64)));
-    {
-        size_t tb = 0;
-        CK(cub::DeviceScan::InclusiveSum(nullptr, tb, cnt.p, g.ptr.p + 1, (int)n));
-        Dev<char> tmp(tb);
-        CK(cub::DeviceScan::InclusiveSum(tmp.p, tb, cnt.p, g.ptr.p + 1, (int)n));
-    }
+    offsets64(cnt.p, g.ptr.p, n);
     CK(cudaMemcpy(&g.nnz, g.ptr.p + n, sizeof(i64), cudaMemcpyDeviceToHost));
     g.idx = Dev<i32>(g.nnz);
     g.w = Dev<float>(g.nnz);
@@ -158,6 +152,8 @@ std::vector<float> level_dev(const DevCsr& G, DevCsrD&& L, bool top, const std::
         std::snprintf(buf, sizeof buf, "level %d: coarsen %lld nodes (%lld edges) into %lld parts (cuda)", depth,
                       (long long)n, (long long)G.nnz, (long long)parts);
         report(buf, t);
+        std::snprintf(buf, sizeof buf, "level %d: coarsen", depth);
+        report_mem(buf);
     }
     Sampled S2;
     std::vector<float> D2;
@@ -210,7 +206,10 @@ void umap_dev(const DevCsr& g, const std::vector<char>& isolated, const float* a
     const InitParams ip = init_params(p);
     std::vector<float> xy = level_dev(g, DevCsrD(), true, D, S, std::pow(ip.a, 0.25), std::pow(ip.b, 0.25), -1, 50,
                                       1, ip);
-    if (vb) report("initialization (cuda)", t);
+    if (vb) {
+        report("initialization (cuda)", t);
+        report_mem("initialization");
+    }
     t = clock_now();
     scale_start_dev(xy.data(), n, p);
     if (vb) report("start scale", t);
@@ -221,6 +220,7 @@ void umap_dev(const DevCsr& g, const std::vector<char>& isolated, const float* a
         std::snprintf(buf, sizeof buf, "layout of %lld nodes, %lld edges, %d epochs (cuda)", (long long)n,
                       (long long)g.nnz, E);
         report(buf, t);
+        report_mem("layout");
     }
     write_out(xy.data(), isolated.data(), n, out);
 }
@@ -238,23 +238,30 @@ void gpu_umap_knn(i64 n, int k, const void* knn_idx, bool idx32, const float* kn
     const bool vb = verbose();
     Clock t0 = clock_now();
     const int E = p.n_epochs >= 0 ? p.n_epochs : default_epochs(n);
+    if (vb) pool_high();  // a new start for the high-water mark
     DevCsr f = gpu_fuzzy_graph_up(n, k, knn_idx, idx32, knn_dist, fix_self);
-    if (vb) report("graph (cuda)", t0);
+    if (vb) {
+        report("graph (cuda)", t0);
+        report_mem("graph");
+    }
     // api.cpp's pruning: below w_max / epochs never fires (runs of at most 10 epochs prune at the default)
     float wmax = 0.0f;
     {
         Dev<float> d_wmax(1);
         size_t tb = 0;
-        CK(cub::DeviceReduce::Max(nullptr, tb, f.w.p, d_wmax.p, (int)f.nnz));
+        CK(cub::DeviceReduce::Max(nullptr, tb, f.w.p, d_wmax.p, f.nnz));
         Dev<char> tmp(std::max<size_t>(tb, 1));
-        CK(cub::DeviceReduce::Max(tmp.p, tb, f.w.p, d_wmax.p, (int)f.nnz));
+        CK(cub::DeviceReduce::Max(tmp.p, tb, f.w.p, d_wmax.p, f.nnz));
         if (f.nnz) d_wmax.to_host(&wmax, 1);
     }
     const float thr = wmax / (float)(E > 10 ? E : default_epochs(n));
     std::vector<char> isolated;
     DevCsr g = prune_dev(f, thr, isolated);
     f = DevCsr();
-    if (vb) report("graph and prune (cuda)", t0);
+    if (vb) {
+        report("graph and prune (cuda)", t0);
+        report_mem("prune");
+    }
     umap_dev(g, isolated, anchor, sample, m, p, E, out);
     if (vb) report("total (cuda)", t0);
 }

@@ -1,8 +1,12 @@
 // Shared by the CUDA files: error checks and device buffers. All .cu files are compiled as one unit (all.cu).
 #pragma once
 #include <cuda_runtime.h>
+#include <cub/device/device_scan.cuh>
+#include <cuda/std/functional>
 
+#include <algorithm>
 #include <climits>
+#include <cstdio>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -56,13 +60,28 @@ inline cudaMemPool_t pool() {  // one per device (the current one); calls from s
     }
     return P[dev];
 }
+// An allocation the pool cannot serve from its free blocks or from the device: the pool's free blocks go back to
+// the device (they may be fragments too small for this one) and it is tried once more.
+inline void* pool_alloc(size_t bytes) {
+    void* p = nullptr;
+    cudaMemPool_t q = pool();
+    cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, q, 0);
+    if (e == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        CK(cudaStreamSynchronize(0));
+        CK(cudaMemPoolTrimTo(q, 0));
+        e = cudaMallocFromPoolAsync(&p, bytes, q, 0);
+    }
+    check(e, ("cudaMallocFromPoolAsync of " + std::to_string(bytes) + " bytes").c_str());
+    return p;
+}
 template <class T>
 struct Dev {
     T* p = nullptr;
     size_t n = 0;
     Dev() = default;
     explicit Dev(size_t n_) : n(n_) {
-        if (n) CK(cudaMallocFromPoolAsync((void**)&p, n * sizeof(T), pool(), 0));
+        if (n) p = (T*)pool_alloc(n * sizeof(T));
     }
     Dev(const T* h, size_t n_) : Dev(n_) {
         if (n) CK(cudaMemcpy(p, h, n * sizeof(T), cudaMemcpyHostToDevice));
@@ -93,13 +112,35 @@ struct DevCsr {
     Dev<float> w;
 };
 
-// cub's counts are int: the device path takes graphs of up to 2^31 - 1 entries (the CPU's has no such limit)
-inline void check_entries(i64 m) {
-    if (m > INT_MAX) throw std::overflow_error("eca-umap CUDA: " + std::to_string(m) + " graph entries, above 2^31 - 1; use device='cpu'");
+// The pool's high-water mark since the last call, in bytes, and a new start (ECA_UMAP_VERBOSE's memory lines)
+inline size_t pool_high(bool reset = true) {
+    cudaMemPool_t q = pool();
+    unsigned long long v = 0, zero = 0;
+    CK(cudaMemPoolGetAttribute(q, cudaMemPoolAttrUsedMemHigh, &v));
+    if (reset) CK(cudaMemPoolSetAttribute(q, cudaMemPoolAttrUsedMemHigh, &zero));
+    return (size_t)v;
+}
+inline void report_mem(const char* what) {
+    std::fprintf(stderr, "eca-umap: %s: device memory high-water %.3f GB\n", what, (double)pool_high() / 1e9);
+}
+
+// out[i] = in[0] + ... + in[i] for i < n, summed in 64 bits (InclusiveSum adds in the input's type: ints wrapped
+// past 2^31 - 1, so a graph of more entries came out with a negative or, past 2^32, a too small count)
+template <class In>
+inline void scan64(const In* in, i64* out, i64 n) {
+    size_t tb = 0;
+    CK(cub::DeviceScan::InclusiveScanInit(nullptr, tb, in, out, ::cuda::std::plus<>{}, (i64)0, n));
+    Dev<char> tmp(std::max<size_t>(tb, 1));
+    CK(cub::DeviceScan::InclusiveScanInit(tmp.p, tb, in, out, ::cuda::std::plus<>{}, (i64)0, n));
+}
+// ptr[0] = 0, ptr[i + 1] = cnt[0] + ... + cnt[i]: a CSR's row offsets from its row lengths
+template <class In>
+inline void offsets64(const In* cnt, i64* ptr, i64 n) {
+    CK(cudaMemsetAsync(ptr, 0, sizeof(i64)));
+    if (n) scan64(cnt, ptr + 1, n);
 }
 
 inline DevCsr upload(const Csr& g) {
-    check_entries(g.nnz());
     DevCsr d;
     d.n = g.n;
     d.nnz = g.nnz();
