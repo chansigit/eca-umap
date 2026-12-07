@@ -17,6 +17,12 @@ PyPI has wheels for Linux on x86-64 with glibc 2.28 or newer (RHEL 8, Ubuntu 20.
 3.13, with the GPU path (below); the GitHub releases carry the same wheels. Other x86-64 Linux systems can build from source (below); other
 CPUs and systems are not supported.
 
+Since 0.1.3 there are wheels for glibc 2.17 (CentOS 7) too; pip takes them only where glibc is older than 2.28,
+and they give the same layouts. numpy 2.3 and later have no wheels for glibc 2.17, so there install with
+`pip install --prefer-binary eca-umap` (or install `numpy<2.3` first) rather than let pip build numpy from source.
+glibc 2.17's `expf` differs from newer ones in the last bit for a few inputs, so a few fuzzy-graph weights, and the
+layouts that follow from them, can differ in the last bits from those on newer systems.
+
 ## Use
 
 ```python
