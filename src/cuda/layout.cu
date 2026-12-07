@@ -44,15 +44,17 @@ struct Step {          // per epoch, computed on the host once
 };
 
 struct Args {
-    i64 n;
-    const i64* ptr;
+    i64 n;                     // all nodes
+    i64 r0, rn;                // this GPU's rows r0 .. r0 + rn (all of them on one GPU)
+    const i64* ptr;            // their row offsets: ptr[i - r0] .. ptr[i - r0 + 1], minus ebase
+    i64 ebase;
     const float2* er;          // per entry: (neighbour's index as bits, w / w_max), one 8-byte load for both
     Step cur;                  // this epoch's, set by the host before each launch: a kernel parameter, not a load
     const double* scale;       // adaptive negative scale (device), null: 1
     float c_neg, a, b, att_k, k0, ig, igg, gi, gcap, b1, b2;
     u32 neg_range;
     i64 heavy_cut;             // rows with more entries go to epoch_heavy_kernel
-    int* q;                    // per node: its negatives this epoch, written for the next by the epoch before
+    int* q;                    // per row: its negatives this epoch, written for the next by the epoch before
 };
 
 // G lanes per node (G = 8, 16 or 32: a group within a warp). The lanes first read the row's firing ratios G at a
@@ -85,9 +87,9 @@ __device__ __forceinline__ void repulsion(float2 p, float2 o, float a, float b, 
     fy += f * dy;
 }
 
-// the Adam step of node i from its summed force
-__device__ __forceinline__ void adam_store(const Args& A, const Step& S, i64 i, float2 p, float4 m, float fx, float fy,
-                                           float4* mv, float2* out) {
+// the Adam step of node i (row li of this GPU) from its summed force
+__device__ __forceinline__ void adam_store(const Args& A, const Step& S, i64 li, i64 i, float2 p, float4 m, float fx,
+                                           float fy, float4* mv, float2* out) {
     float nx = p.x, ny = p.y;
     if (fx != 0.0f) {
         m.x = A.b1 * m.x + (1.0f - A.b1) * fx;
@@ -99,7 +101,7 @@ __device__ __forceinline__ void adam_store(const Args& A, const Step& S, i64 i, 
         m.w = A.b2 * m.w + (1.0f - A.b2) * (fy * fy);
         ny = p.y + S.alpha * (m.y * S.ibc1) / (sqrtf(m.w * S.ibc2) + 1e-4f);
     }
-    mv[i] = m;
+    mv[li] = m;
     out[i] = make_float2(nx, ny);
 }
 
@@ -133,15 +135,15 @@ __global__ void __launch_bounds__(EU_ETPB, EU_MINB) epoch_warp_kernel(Args A, in
     const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
     const int lane = threadIdx.x & (G - 1);
     // no early return: every lane of the warp takes part in the shuffles below; a group past the end has no edges
-    const bool valid = t / G < A.n;
-    const i64 i = valid ? t / G : A.n - 1;
+    const bool valid = t / G < A.rn;
+    const i64 li = valid ? t / G : A.rn - 1, i = A.r0 + li;
     // loads that depend on nothing: issued first, so their latencies overlap (the kernel waits on memory, not on
     // arithmetic: a node's work is a chain of dependent loads)
-    const i64 e0 = A.ptr[i], e1r = valid ? A.ptr[i + 1] : e0;
+    const i64 e0 = A.ptr[li] - A.ebase, e1r = valid ? A.ptr[li + 1] - A.ebase : e0;
     const bool mine = e1r - e0 <= A.heavy_cut;  // longer rows: epoch_heavy_kernel
     const i64 e1 = mine ? e1r : e0;
     const float2 p = xy[i];
-    const float4 m0 = lane == 0 ? mv[i] : make_float4(0, 0, 0, 0);
+    const float4 m0 = lane == 0 ? mv[li] : make_float4(0, 0, 0, 0);
     const i32 rk = rank && lane == 0 ? rank[i] : 0;
     const Step S = A.cur;
     const float K = A.scale ? (float)(*A.scale) * A.k0 : A.k0;
@@ -152,7 +154,7 @@ __global__ void __launch_bounds__(EU_ETPB, EU_MINB) epoch_warp_kernel(Args A, in
     // pass over the row, and the node's first load is no longer a round trip that everything else waits on.
     int Q;
     if (ep > 1) {
-        Q = valid && mine ? A.q[i] : 0;
+        Q = valid && mine ? A.q[li] : 0;
     } else {
         Q = 0;
         for (i64 e = e0 + lane; e < e1; e += G) {
@@ -209,8 +211,8 @@ __global__ void __launch_bounds__(EU_ETPB, EU_MINB) epoch_warp_kernel(Args A, in
         Qn += __shfl_xor_sync(0xffffffffu, Qn, o, G);
     }
     if (lane || !valid || !mine) return;
-    A.q[i] = Qn;
-    adam_store(A, S, i, p, m0, fx, fy, mv, out);
+    A.q[li] = Qn;
+    adam_store(A, S, li, i, p, m0, fx, fy, mv, out);
 }
 
 // Rows longer than A.heavy_cut: one block of TPB threads per node (epoch_warp_kernel skips them). Coarse levels of
@@ -225,8 +227,8 @@ __global__ void __launch_bounds__(TPB) epoch_heavy_kernel(Args A, int ep, const 
     __shared__ float sx[TPB], sy[TPB];
     __shared__ int sq[TPB];
     const int t = threadIdx.x;
-    const i64 i = heavy[blockIdx.x];
-    const i64 e0 = A.ptr[i], e1 = A.ptr[i + 1];
+    const i64 li = heavy[blockIdx.x], i = A.r0 + li;
+    const i64 e0 = A.ptr[li] - A.ebase, e1 = A.ptr[li + 1] - A.ebase;
     const float2 p = xy[i];
     const Step S = A.cur;
     const float K = A.scale ? (float)(*A.scale) * A.k0 : A.k0;
@@ -234,7 +236,7 @@ __global__ void __launch_bounds__(TPB) epoch_heavy_kernel(Args A, int ep, const 
     const float a = A.a, b = A.b;
     int Q;
     if (ep > 1) {
-        Q = A.q[i];
+        Q = A.q[li];
     } else {
         int q = 0;
         for (i64 e = e0 + t; e < e1; e += TPB) {
@@ -291,8 +293,8 @@ __global__ void __launch_bounds__(TPB) epoch_heavy_kernel(Args A, int ep, const 
         __syncthreads();
     }
     if (t == 0) {
-        A.q[i] = sq[0];
-        adam_store(A, S, i, p, mv[i], sx[0], sy[0], mv, out);
+        A.q[li] = sq[0];
+        adam_store(A, S, li, i, p, mv[li], sx[0], sy[0], mv, out);
     }
 }
 
@@ -607,9 +609,84 @@ __global__ void fr_update_kernel(const double* lr, const int* ok, double* state)
     }
 }
 
+// the row boundaries of D GPUs: rb[d] the first row whose offset reaches d / D of the entries, eb[d] its offset
+__global__ void split_kernel(i64 n, const i64* ptr, int D, i64* rb, i64* eb) {
+    const int d = threadIdx.x;
+    if (d > D) return;
+    const i64 target = ptr[n] / D * d + ptr[n] % D * d / D;  // floor(nnz d / D) without overflow
+    i64 lo = 0, hi = n;
+    while (lo < hi) {
+        const i64 mid = (lo + hi) / 2;
+        if (ptr[mid] < target) lo = mid + 1;
+        else hi = mid;
+    }
+    rb[d] = d == D ? n : lo;
+    eb[d] = ptr[rb[d]];
+}
+
+// layouts of at least this many nodes are split over the call's GPUs (ECA_UMAP_CUDA_MULTI_MIN: tests)
+inline i64 multi_min() {
+    const char* e = std::getenv("ECA_UMAP_CUDA_MULTI_MIN");
+    return e ? std::atoll(e) : (i64)1 << 20;
+}
+
+// one GPU's share of a layout (gpu_layout_dev)
+struct Part {
+    int dev = 0;
+    i64 r0 = 0, rn = 0, ebase = 0;
+    const i64* ptr = nullptr;
+    const float2* er = nullptr;
+    Dev<i64> own_ptr;
+    Dev<float2> own_er;
+    Dev<Step> steps;
+    Dev<float2> xy, out;
+    float2 *cur = nullptr, *nxt = nullptr;
+    Dev<float4> mv;
+    Dev<int> q;
+    Dev<double> state;
+    Dev<float> key;
+    Dev<u32> mm, hist;
+    Dev<unsigned long long> ctr;
+    Dev<u64> status;
+    Dev<u16> b1;
+    Dev<i32> v1, porder, rank;
+    Dev<float2> sorted;
+    Dev<double> lr;
+    Dev<int> ok;
+    Dev<i32> heavy;
+    int n_heavy = 0, etpb = 64;
+    cudaEvent_t done = nullptr;
+    Part() = default;
+    Part(const Part&) = delete;
+    ~Part() {
+        if (done) cudaEventDestroy(done);
+    }
+};
+// every GPU of a layout idle before its buffers are freed (copies into one GPU's buffers run on another's stream)
+struct SyncAll {
+    const std::vector<int>* devs;
+    ~SyncAll() {
+        if (devs->size() < 2) return;
+        for (int d : *devs) {
+            cudaSetDevice(d);
+            cudaDeviceSynchronize();
+        }
+        cudaSetDevice((*devs)[0]);
+    }
+};
+
 constexpr i64 SMALL = 1024;
 
 }  // namespace
+
+int gpu_count() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return count;
+}
 
 bool gpu_available(std::string* info) {
     int count = 0;
@@ -639,13 +716,27 @@ void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p) {
     gpu_layout_dev(upload(g), xy, p);
 }
 
-// The optimization of xy (host, n x 2, in place) on graph g already on the device
+// The optimization of xy (host, n x 2, in place) on graph g already on the device.
+//
+// On several GPUs (call_devices, layouts of at least MULTI_MIN nodes): each GPU takes a range of rows with about
+// the same number of entries (their entries, Adam moments and negative counts go to it) and holds all the
+// coordinates. An epoch: every GPU sorts the hard negatives' order and samples the force ratio for itself (the same
+// inputs, the same integer counts and the same code: the same order and scale on each), computes its rows, and
+// sends their new coordinates to every other GPU (cudaMemcpyPeerAsync); the next epoch on a GPU waits for the
+// others' copies (an event each). A node's sums never cross GPUs, so the result is the one GPU's to the bit.
 void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     const i64 n = g.n, nnz = g.nnz;
     const int E = p.n_epochs;
     if (n == 0 || nnz == 0 || E < 2) return;  // epoch 0 never fires an edge
     const bool vb = verbose();
     Clock t0 = clock_now();
+    int dev0 = 0;
+    CK(cudaGetDevice(&dev0));
+    std::vector<int> devs{dev0};  // the current one first
+    if (call_devices.size() > 1 && n >= multi_min())
+        for (int d : call_devices)
+            if (d != dev0) devs.push_back(d);
+    const int D = (int)devs.size();
     Dev<float2> d_er(nnz);
     Dev<float> d_wmax(1);
     {
@@ -681,43 +772,102 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
         S.ps = (float)std::sin(theta);
         S.fr_salt = mix64(es ^ 0xada9ULL);
     }
-
-    Dev<Step> d_steps(steps.data(), E);
-    Dev<float2> d_xy((const float2*)xy, n), d_out(n);
-    Dev<float4> d_mv(n);
-    Dev<int> d_q(n);
-    CK(cudaMemset(d_mv.p, 0, n * sizeof(float4)));
-    const double st[3] = {scale0, -1.0, scale0};
-    Dev<double> d_state(st, 3);
-    // hard negatives
+    // the rows of each GPU: boundaries at equal shares of the entries
+    std::vector<i64> rb(D + 1), eb(D + 1);
+    if (D == 1) {
+        rb = {0, n};
+        eb = {0, nnz};
+    } else {
+        enable_peers(devs);
+        Dev<i64> d_rb(D + 1), d_eb(D + 1);
+        split_kernel<<<1, 64>>>(n, g.ptr.p, D, d_rb.p, d_eb.p);
+        d_rb.to_host(rb.data(), D + 1);
+        d_eb.to_host(eb.data(), D + 1);
+    }
     const i64 B = std::min<i64>(16384, std::max<i64>(16, n / 8));
     static_assert(WD * WD >= 16384, "two 7-bit digits hold every bucket");
     const i64 tiles = window ? (n + WTILE - 1) / WTILE : 0;
     const unsigned hist_blocks = std::min(blocks(n), 256u);
-    Dev<float> d_key(window ? n : 0);
-    Dev<u32> d_mm(window ? 2 : 0), d_hist(window ? 4 * WD : 0);
-    Dev<unsigned long long> d_ctr(window ? 2 : 0);
-    Dev<u64> d_status(2 * tiles * WD);
-    Dev<u16> d_b1(window ? n : 0);
-    Dev<i32> d_v1(window ? n : 0), d_porder(window ? n : 0), d_rank(window ? n : 0);
-    Dev<float2> d_sorted(window ? n : 0);
-    Dev<double> d_lr(window ? 128 : 0);
-    Dev<int> d_ok(window ? 128 : 0);
-    if (window) {  // pool memory comes back as it was left: look-back words of an earlier level could match a tag
-        CK(cudaMemsetAsync(d_mm.p, 0, 2 * sizeof(u32)));
-        CK(cudaMemsetAsync(d_hist.p, 0, 4 * WD * sizeof(u32)));
-        CK(cudaMemsetAsync(d_ctr.p, 0, 2 * sizeof(unsigned long long)));
-        CK(cudaMemsetAsync(d_status.p, 0, 2 * tiles * WD * sizeof(u64)));
+    // rows above HEAVY entries get a block each (none in a kNN graph's top level, a few in coarse levels)
+    constexpr i64 HEAVY = 256;
+    std::vector<Part> parts(D);
+    SyncAll sync_all{&devs};  // destroyed first: no peer copy still in flight when the buffers go
+    for (int d = 0; d < D; ++d) {
+        Part& P = parts[d];
+        P.dev = devs[d];
+        CK(cudaSetDevice(P.dev));
+        P.r0 = rb[d];
+        P.rn = rb[d + 1] - rb[d];
+        P.ebase = d ? eb[d] : 0;
+        if (d == 0) {  // rows from 0: the graph's own offsets and the whole entry array
+            P.ptr = g.ptr.p;
+            P.er = d_er.p;
+        } else {
+            P.own_ptr = Dev<i64>(P.rn + 1);
+            P.own_er = Dev<float2>(std::max<i64>(eb[d + 1] - eb[d], 1));
+            CK(cudaMemcpyPeer(P.own_ptr.p, P.dev, g.ptr.p + P.r0, dev0, (P.rn + 1) * sizeof(i64)));
+            if (eb[d + 1] > eb[d])
+                CK(cudaMemcpyPeer(P.own_er.p, P.dev, d_er.p + eb[d], dev0, (eb[d + 1] - eb[d]) * sizeof(float2)));
+            P.ptr = P.own_ptr.p;
+            P.er = P.own_er.p;
+        }
+        P.steps = Dev<Step>(steps.data(), E);
+        P.xy = Dev<float2>((const float2*)xy, n);
+        P.out = Dev<float2>(n);
+        P.mv = Dev<float4>(std::max<i64>(P.rn, 1));
+        P.q = Dev<int>(std::max<i64>(P.rn, 1));
+        CK(cudaMemset(P.mv.p, 0, P.mv.n * sizeof(float4)));
+        const double st[3] = {scale0, -1.0, scale0};
+        P.state = Dev<double>(st, 3);
+        P.key = Dev<float>(window ? n : 0);
+        P.mm = Dev<u32>(window ? 2 : 0);
+        P.hist = Dev<u32>(window ? 4 * WD : 0);
+        P.ctr = Dev<unsigned long long>(window ? 2 : 0);
+        P.status = Dev<u64>(2 * tiles * WD);
+        P.b1 = Dev<u16>(window ? n : 0);
+        P.v1 = Dev<i32>(window ? n : 0);
+        P.porder = Dev<i32>(window ? n : 0);
+        P.rank = Dev<i32>(window ? n : 0);
+        P.sorted = Dev<float2>(window ? n : 0);
+        P.lr = Dev<double>(window ? 128 : 0);
+        P.ok = Dev<int>(window ? 128 : 0);
+        if (window) {  // pool memory comes back as it was left: look-back words of an earlier level could match a tag
+            CK(cudaMemsetAsync(P.mm.p, 0, 2 * sizeof(u32)));
+            CK(cudaMemsetAsync(P.hist.p, 0, 4 * WD * sizeof(u32)));
+            CK(cudaMemsetAsync(P.ctr.p, 0, 2 * sizeof(unsigned long long)));
+            CK(cudaMemsetAsync(P.status.p, 0, 2 * tiles * WD * sizeof(u64)));
+        }
+        if (P.rn) {
+            Dev<int> flag(P.rn), pos(P.rn);
+            heavy_flag_kernel<<<blocks(P.rn), TPB>>>(P.rn, P.ptr, HEAVY, flag.p);
+            size_t tb = 0;
+            CK(cub::DeviceScan::ExclusiveSum(nullptr, tb, flag.p, pos.p, P.rn));
+            Dev<char> tmp(std::max<size_t>(tb, 1));
+            CK(cub::DeviceScan::ExclusiveSum(tmp.p, tb, flag.p, pos.p, P.rn));
+            int last[2];
+            CK(cudaMemcpy(&last[0], pos.p + P.rn - 1, sizeof(int), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(&last[1], flag.p + P.rn - 1, sizeof(int), cudaMemcpyDeviceToHost));
+            P.n_heavy = last[0] + last[1];
+            P.heavy = Dev<i32>(P.n_heavy);
+            if (P.n_heavy) heavy_list_kernel<<<blocks(P.rn), TPB>>>(P.rn, flag.p, pos.p, P.heavy.p);
+        }
+        P.etpb = epoch_block();
+        if (D > 1) CK(cudaEventCreateWithFlags(&P.done, cudaEventDisableTiming));
+        P.cur = P.xy.p;
+        P.nxt = P.out.p;
     }
+    CK(cudaSetDevice(dev0));
+    cudaEvent_t mark = nullptr;  // Ctrl-C: the host stays at most 100 epochs ahead of the device
+    CK(cudaEventCreateWithFlags(&mark, cudaEventDisableTiming));
+    struct EventGuard {
+        cudaEvent_t e;
+        ~EventGuard() { cudaEventDestroy(e); }
+    } mark_guard{mark};
     if (vb) report("cuda upload", t0);
     Clock t1 = clock_now();
 
     Args A;
     A.n = n;
-    A.ptr = g.ptr.p;
-    A.er = d_er.p;
-    A.q = d_q.p;
-    A.scale = small ? nullptr : d_state.p;
     A.c_neg = (float)(p.nsr / 1.5);
     A.a = (float)p.a;
     A.b = (float)p.b;
@@ -730,64 +880,84 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     A.b1 = b1;
     A.b2 = b2;
     A.neg_range = (u32)(window ? Reff : n);
-    // rows above HEAVY entries get a block each (none in a kNN graph's top level, a few in coarse levels)
-    constexpr i64 HEAVY = 256;
     A.heavy_cut = HEAVY;
-    Dev<i32> d_heavy;
     int n_heavy = 0;
-    {
-        Dev<int> flag(n), pos(n);
-        heavy_flag_kernel<<<blocks(n), TPB>>>(n, g.ptr.p, HEAVY, flag.p);
-        size_t tb = 0;
-        CK(cub::DeviceScan::ExclusiveSum(nullptr, tb, flag.p, pos.p, n));
-        Dev<char> tmp(std::max<size_t>(tb, 1));
-        CK(cub::DeviceScan::ExclusiveSum(tmp.p, tb, flag.p, pos.p, n));
-        int last[2];
-        CK(cudaMemcpy(&last[0], pos.p + n - 1, sizeof(int), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(&last[1], flag.p + n - 1, sizeof(int), cudaMemcpyDeviceToHost));
-        n_heavy = last[0] + last[1];
-        d_heavy = Dev<i32>(n_heavy);
-        if (n_heavy) heavy_list_kernel<<<blocks(n), TPB>>>(n, flag.p, pos.p, d_heavy.p);
-    }
+    for (const Part& P : parts) n_heavy += P.n_heavy;
 
-    int ep_now = 0;
-    const int etpb = epoch_block();
-    auto launch = [&](auto kern, int lanes, const float2* c, float2* x) {
-        kern<<<(unsigned)(((i64)lanes * n + etpb - 1) / etpb), etpb>>>(A, ep_now, c, x, d_mv.p, window ? d_sorted.p : c,
-                                              window ? d_rank.p : nullptr);
-    };
-    float2 *cur = d_xy.p, *nxt = d_out.p;
     for (int ep = 1; ep < E; ++ep) {
-        if (window) {
-            const bool fr = p.adapt && ep >= 10 && ep <= E / 2 && ep % 10 == 0;
-            const int par = ep & 1;
-            key_kernel<<<blocks(n), TPB>>>(n, cur, d_steps.p, ep, d_key.p, d_mm.p);
-            whist_kernel<<<hist_blocks, TPB>>>(n, B, d_key.p, d_mm.p, d_hist.p, par, d_ctr.p);
-            wpass_kernel<false><<<(unsigned)tiles, TPB>>>(n, B, ep, d_key.p, d_mm.p, nullptr, nullptr, d_hist.p, par,
-                                                          d_ctr.p, d_status.p, tiles, d_b1.p, d_v1.p, nullptr, nullptr,
-                                                          nullptr, nullptr, nullptr);
-            wpass_kernel<true><<<(unsigned)tiles, TPB>>>(n, B, ep, nullptr, nullptr, d_b1.p, d_v1.p, d_hist.p, par,
-                                                         d_ctr.p, d_status.p, tiles, nullptr, nullptr, cur, d_rank.p,
-                                                         d_sorted.p, fr ? d_porder.p : nullptr, d_mm.p);
-            if (fr) {
-                fr_sample_kernel<<<128, 1>>>(n, Reff, cur, d_porder.p, d_steps.p, ep, p.a, p.b, p.gamma, d_lr.p, d_ok.p);
-                fr_update_kernel<<<1, 128>>>(d_lr.p, d_ok.p, d_state.p);
+        const bool fr = window && p.adapt && ep >= 10 && ep <= E / 2 && ep % 10 == 0;
+        const int par = ep & 1;
+        for (int d = 0; d < D; ++d) {
+            Part& P = parts[d];
+            if (D > 1) {
+                CK(cudaSetDevice(P.dev));
+                if (ep > 1)  // the other GPUs' rows of the last epoch have arrived
+                    for (int e = 0; e < D; ++e)
+                        if (e != d) CK(cudaStreamWaitEvent(0, parts[e].done, 0));
+            }
+            float2 *cur = P.cur, *nxt = P.nxt;
+            if (window) {
+                key_kernel<<<blocks(n), TPB>>>(n, cur, P.steps.p, ep, P.key.p, P.mm.p);
+                whist_kernel<<<hist_blocks, TPB>>>(n, B, P.key.p, P.mm.p, P.hist.p, par, P.ctr.p);
+                wpass_kernel<false><<<(unsigned)tiles, TPB>>>(n, B, ep, P.key.p, P.mm.p, nullptr, nullptr, P.hist.p, par,
+                                                              P.ctr.p, P.status.p, tiles, P.b1.p, P.v1.p, nullptr,
+                                                              nullptr, nullptr, nullptr, nullptr);
+                wpass_kernel<true><<<(unsigned)tiles, TPB>>>(n, B, ep, nullptr, nullptr, P.b1.p, P.v1.p, P.hist.p, par,
+                                                             P.ctr.p, P.status.p, tiles, nullptr, nullptr, cur, P.rank.p,
+                                                             P.sorted.p, fr ? P.porder.p : nullptr, P.mm.p);
+                if (fr) {
+                    fr_sample_kernel<<<128, 1>>>(n, Reff, cur, P.porder.p, P.steps.p, ep, p.a, p.b, p.gamma, P.lr.p,
+                                                 P.ok.p);
+                    fr_update_kernel<<<1, 128>>>(P.lr.p, P.ok.p, P.state.p);
+                }
+            }
+            A.r0 = P.r0;
+            A.rn = P.rn;
+            A.ptr = P.ptr;
+            A.ebase = P.ebase;
+            A.er = P.er;
+            A.q = P.q.p;
+            A.scale = small ? nullptr : P.state.p;
+            A.cur = steps[ep];
+            const float2* neg = window ? P.sorted.p : cur;
+            const i32* rank = window ? P.rank.p : nullptr;
+            if (P.rn) {
+                const unsigned nb = (unsigned)(((i64)G * P.rn + P.etpb - 1) / P.etpb);
+#define EU_K(g, u) if (G == g && U == u) epoch_warp_kernel<g, u><<<nb, P.etpb>>>(A, ep, cur, nxt, P.mv.p, neg, rank); else
+                EU_K(16, 2) EU_K(16, 1) EU_K(32, 2) EU_K(32, 1) EU_K(8, 2) EU_K(8, 1)
+                throw std::invalid_argument("ECA_UMAP_CUDA_LANES / ECA_UMAP_CUDA_UNROLL: no such kernel");
+#undef EU_K
+                if (P.n_heavy)
+                    epoch_heavy_kernel<<<P.n_heavy, TPB>>>(A, ep, P.heavy.p, cur, nxt, P.mv.p, neg, rank);
+            }
+            if (D > 1) {  // this GPU's new rows to every other GPU
+                for (int e = 0; e < D; ++e)
+                    if (e != d && P.rn)
+                        CK(cudaMemcpyPeerAsync(parts[e].nxt + P.r0, parts[e].dev, nxt + P.r0, P.dev,
+                                               P.rn * sizeof(float2), 0));
+                CK(cudaEventRecord(P.done, 0));
             }
         }
-        ep_now = ep;
-        A.cur = steps[ep];
-#define EU_K(g, u) if (G == g && U == u) launch(epoch_warp_kernel<g, u>, g, cur, nxt); else
-        EU_K(16, 2) EU_K(16, 1) EU_K(32, 2) EU_K(32, 1) EU_K(8, 2) EU_K(8, 1)
-        throw std::invalid_argument("ECA_UMAP_CUDA_LANES / ECA_UMAP_CUDA_UNROLL: no such kernel");
-#undef EU_K
-        if (n_heavy)
-            epoch_heavy_kernel<<<n_heavy, TPB>>>(A, ep, d_heavy.p, cur, nxt, d_mv.p, window ? d_sorted.p : cur,
-                                                 window ? d_rank.p : nullptr);
-        std::swap(cur, nxt);
+        for (Part& P : parts) std::swap(P.cur, P.nxt);
+        if (ep % 50 == 0) {
+            if (D > 1) CK(cudaSetDevice(dev0));
+            CK(cudaEventSynchronize(mark));
+            CK(cudaEventRecord(mark, 0));
+            poll_interrupt();
+        }
+    }
+    if (D > 1) {
+        CK(cudaSetDevice(dev0));
+        for (int e = 1; e < D; ++e) CK(cudaStreamWaitEvent(0, parts[e].done, 0));
     }
     CK(cudaGetLastError());
-    CK(cudaMemcpy(xy, cur, n * sizeof(float2), cudaMemcpyDeviceToHost));
-    if (vb) report(("cuda epochs (" + std::to_string(G) + " lanes per node, " + std::to_string(U) + " rounds per step, " + std::to_string(n_heavy) + " heavy rows)").c_str(), t1);
+    CK(cudaMemcpy(xy, parts[0].cur, n * sizeof(float2), cudaMemcpyDeviceToHost));
+    if (vb) {
+        std::string what = "cuda epochs (" + std::to_string(G) + " lanes per node, " + std::to_string(U) +
+                           " rounds per step, " + std::to_string(n_heavy) + " heavy rows";
+        if (D > 1) what += ", " + std::to_string(D) + " GPUs";
+        report((what + ")").c_str(), t1);
+    }
 }
 
 }  // namespace eu

@@ -140,6 +140,7 @@ void projection_order(const float* xy, i64 n, double theta, int threads, i32* or
 // the current device runs this build's kernels; info: its name, or why not.
 void gpu_optimize_layout(const Csr& g, float* xy, const LayoutParams& p);
 bool gpu_available(std::string* info);
+int gpu_count();  // CUDA devices (0 without CUDA or a driver)
 
 // Alpha schedule of umap-learn's Adam optimizer.
 std::vector<double> alpha_schedule(int n_epochs, double alpha0, bool good_init);
@@ -221,7 +222,9 @@ struct UmapParams {
     int kernel = 0;
     bool pin = true;  // pin the threads one per CPU of the caller's CPU set for the call (api.cpp, Pin)
     int device = 0;   // 0: the CPU; 1: the CUDA GPU
-    int (*check)() = nullptr;  // asked between epochs on the CPU (poll_interrupt); nonzero ends the call
+    const int* devices = nullptr;  // the GPUs (n_devices of them; none: the current one); the first builds the
+    int n_devices = 0;             // graph and the initialization, large layouts are split over all (src/cuda)
+    int (*check)() = nullptr;  // asked between epochs (poll_interrupt; the GPU's every 50); nonzero ends the call
 };
 // Ctrl-C: during umap() the calling thread's p.check, asked by poll_interrupt between the CPU's epochs at most every
 // 0.2 s, outside parallel regions. Nonzero throws Interrupted; the Python wrapper's check (Python's signal handlers,

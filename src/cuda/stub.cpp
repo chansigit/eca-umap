@@ -10,6 +10,8 @@ bool gpu_available(std::string* info) {
     return false;
 }
 
+int gpu_count() { return 0; }
+
 void gpu_optimize_layout(const Csr&, float*, const LayoutParams&) {
     throw std::runtime_error("eca-umap was built without CUDA");
 }

@@ -229,12 +229,19 @@ void umap_dev(const DevCsr& g, const std::vector<char>& isolated, const float* a
 
 void gpu_umap_pruned(const Csr& g, const std::vector<char>& isolated, const float* anchor, const i64* sample, i64 m,
                      const UmapParams& p, int E, float* out) {
+    DeviceScope ds(p);
     umap_dev(upload(g), isolated, anchor, sample, m, p, E, out);
 }
 
 void gpu_umap_knn(i64 n, int k, const void* knn_idx, bool idx32, const float* knn_dist, bool fix_self, const float* anchor,
                   const i64* sample, i64 m, const UmapParams& p, float* out) {
     if (k < 1) throw std::invalid_argument("eca-umap: the kNN table needs at least one column");
+    DeviceScope ds(p);
+    struct Check {  // Ctrl-C between epochs (poll_interrupt), as api.cpp's umap() sets it for the CPU
+        int (*prev)() = interrupt_check;
+        ~Check() { interrupt_check = prev; }
+    } restore_check;
+    interrupt_check = p.check;
     const bool vb = verbose();
     Clock t0 = clock_now();
     const int E = p.n_epochs >= 0 ? p.n_epochs : default_epochs(n);

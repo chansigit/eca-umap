@@ -10,6 +10,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "../eca_umap.hpp"
 
@@ -75,27 +76,40 @@ inline void* pool_alloc(size_t bytes) {
     check(e, ("cudaMallocFromPoolAsync of " + std::to_string(bytes) + " bytes").c_str());
     return p;
 }
+// A free on the device the block came from (the legacy stream of that device; the layout on several GPUs holds
+// buffers of each while another is current)
+inline void free_on(void* p, int dev) {
+    int cur = dev;
+    cudaGetDevice(&cur);
+    if (cur != dev) cudaSetDevice(dev);
+    cudaFreeAsync(p, 0);
+    if (cur != dev) cudaSetDevice(cur);
+}
 template <class T>
 struct Dev {
     T* p = nullptr;
     size_t n = 0;
+    int dev = 0;
     Dev() = default;
     explicit Dev(size_t n_) : n(n_) {
-        if (n) p = (T*)pool_alloc(n * sizeof(T));
+        if (n) {
+            CK(cudaGetDevice(&dev));
+            p = (T*)pool_alloc(n * sizeof(T));
+        }
     }
     Dev(const T* h, size_t n_) : Dev(n_) {
         if (n) CK(cudaMemcpy(p, h, n * sizeof(T), cudaMemcpyHostToDevice));
     }
     ~Dev() {
-        if (p) cudaFreeAsync(p, 0);
+        if (p) free_on(p, dev);
     }
     Dev(const Dev&) = delete;
     Dev& operator=(const Dev&) = delete;
-    Dev(Dev&& o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    Dev(Dev&& o) noexcept : p(o.p), n(o.n), dev(o.dev) { o.p = nullptr; o.n = 0; }
     Dev& operator=(Dev&& o) noexcept {
         if (this != &o) {
-            if (p) cudaFreeAsync(p, 0);
-            p = o.p; n = o.n; o.p = nullptr; o.n = 0;
+            if (p) free_on(p, dev);
+            p = o.p; n = o.n; dev = o.dev; o.p = nullptr; o.n = 0;
         }
         return *this;
     }
@@ -160,6 +174,52 @@ inline Csr download(const DevCsr& d) {
     d.idx.to_host(g.idx.data(), d.nnz);
     d.w.to_host(g.w.data(), d.nnz);
     return g;
+}
+
+// The GPUs of the current call (UmapParams.devices; empty: the current device alone), set by the entry points
+// (umap.cu) for their duration. The first one is current during the call: the graph, the coarsening and every
+// layout below MULTI_MIN nodes run there; larger layouts are split over all of them (layout.cu).
+thread_local std::vector<int> call_devices;
+struct DeviceScope {  // devices[0] current for the call, the caller's device back afterwards
+    int prev = -1;
+    std::vector<int> saved;
+    explicit DeviceScope(const UmapParams& p) {
+        saved.swap(call_devices);
+        call_devices.assign(p.devices, p.devices + (p.devices ? p.n_devices : 0));
+        if (!call_devices.empty()) {
+            CK(cudaGetDevice(&prev));
+            CK(cudaSetDevice(call_devices[0]));
+        }
+    }
+    ~DeviceScope() {
+        if (prev >= 0) cudaSetDevice(prev);
+        call_devices.swap(saved);
+    }
+};
+// Peer access between every two of devs, where the hardware allows it, for the copies and for our pools' memory
+// (pool memory is not mapped to a peer by cudaDeviceEnablePeerAccess alone). Without it the copies go through the
+// host. Leaves devs[0] current.
+inline void enable_peers(const std::vector<int>& devs) {
+    std::vector<cudaMemPool_t> pools;
+    for (int d : devs) {
+        CK(cudaSetDevice(d));
+        pools.push_back(pool());
+    }
+    for (size_t i = 0; i < devs.size(); ++i)
+        for (size_t j = 0; j < devs.size(); ++j) {
+            int ok = 0;
+            if (i == j || cudaDeviceCanAccessPeer(&ok, devs[i], devs[j]) != cudaSuccess || !ok) continue;
+            CK(cudaSetDevice(devs[i]));
+            const cudaError_t e = cudaDeviceEnablePeerAccess(devs[j], 0);
+            if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) check(e, "cudaDeviceEnablePeerAccess");
+            cudaGetLastError();
+            cudaMemAccessDesc a = {};
+            a.location.type = cudaMemLocationTypeDevice;
+            a.location.id = devs[i];
+            a.flags = cudaMemAccessFlagsProtReadWrite;
+            CK(cudaMemPoolSetAccess(pools[j], &a, 1));  // device i reaches device j's pool
+        }
+    CK(cudaSetDevice(devs[0]));
 }
 
 constexpr int TPB = 256;

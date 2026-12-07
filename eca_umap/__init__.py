@@ -18,7 +18,7 @@ try:  # the distribution's version: the image wheel's carries its commit (0.1.3+
     __version__ = metadata.version("eca-umap")
 except metadata.PackageNotFoundError:  # an in-place build
     __version__ = "0.1.3"
-__all__ = ["umap", "fuzzy_graph", "find_ab_params", "kernel_name", "gpu_info"]
+__all__ = ["umap", "fuzzy_graph", "find_ab_params", "kernel_name", "gpu_info", "gpu_count"]
 
 ANCHOR_SAMPLE = 16384
 MAX_NODES = 2**31 - 1  # node ids are int32
@@ -60,6 +60,28 @@ def kernel_name():
 def gpu_info():
     """(available, the CUDA device's name or why there is none): what umap(device="cuda") would use."""
     return _core.gpu_info()
+
+
+def gpu_count():
+    """The CUDA devices this process sees (0 without CUDA): umap(devices=)'s choices."""
+    return _core.cuda_devices()
+
+
+def _devices(devices, device):
+    """umap()'s devices as a list of device numbers, or None (the current device)"""
+    if devices is None:
+        return None
+    if device != "cuda":
+        raise ValueError('devices needs device="cuda"')
+    count = gpu_count()
+    if isinstance(devices, (int, np.integer)) and not isinstance(devices, bool):
+        if not 1 <= devices <= count:
+            raise ValueError(f"devices is {devices}, but there are {count} CUDA devices")
+        return list(range(int(devices)))
+    ds = [int(d) for d in devices]
+    if not ds or len(set(ds)) != len(ds) or not all(0 <= d < count for d in ds):
+        raise ValueError(f"devices must be distinct numbers of the {count} CUDA devices, got {devices!r}")
+    return ds
 
 
 @lru_cache(maxsize=None)
@@ -182,6 +204,7 @@ def umap(
     num_threads=1,
     pin_threads=True,
     device="cpu",
+    devices=None,
     _kernel=0,
 ):
     """UMAP layout (n x 2, float32) of `data` (n x d, d >= 2: PCA or batch-corrected coordinates).
@@ -204,6 +227,11 @@ def umap(
 
     device: "cpu", or "cuda" for the current CUDA device: from a kNN table the graph, the initialization and the
     layout are computed there and the table goes up once; a given graph is copied up once. num_threads is not used.
+
+    devices (device="cuda"): None, the current device; k, the first k devices (gpu_count()); or a list of device
+    numbers. The first builds the graph and the initialization; every layout of at least 2^20 nodes is split over
+    all of them by rows, each GPU holding all the coordinates (n x 8 bytes each, plus its share of the graph).
+    The result is the same to the bit on any number of the same GPUs. The caller's current device is restored.
     """
     if device not in ("cpu", "cuda"):
         raise ValueError('device must be "cpu" or "cuda"')
@@ -224,6 +252,7 @@ def umap(
     repulsion_strength = _real("repulsion_strength", repulsion_strength, True)
     init_scale = _real("init_scale", init_scale, True)
     _finite(data, "data")
+    devs = _devices(devices, device)
     own = graph is None  # built here: a valid CSR graph by construction
     if graph is None:
         if knn_indices is None or knn_dists is None:
@@ -251,6 +280,7 @@ def umap(
                 nsel,
                 int(seed) & 0xFFFFFFFFFFFFFFFF,
                 init_scale,
+                devs,
             )
         graph = fuzzy_graph(
             knn_indices, knn_dists, fix_self_nn=fix_self_nn, num_threads=num_threads, device=device
@@ -290,4 +320,5 @@ def umap(
         bool(pin_threads),
         init_scale,
         1 if device == "cuda" else 0,
+        devs,
     )

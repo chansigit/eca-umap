@@ -29,9 +29,13 @@ def blobs(n, centres=3, dim=10, sep=8.0, seed=0):
 
 
 def knn(X, k):
-    d = np.sqrt(np.maximum(((X[:, None, :] - X[None, :, :]) ** 2).sum(-1), 0))
-    idx = np.argsort(d, axis=1, kind="stable")[:, :k]
-    dist = np.take_along_axis(d, idx, 1)
+    idx, dist = [], []
+    for r in range(0, X.shape[0], 1000):  # 1,000 rows at a time: the same values, bounded memory
+        d = np.sqrt(np.maximum(((X[r:r + 1000, None, :] - X[None, :, :]) ** 2).sum(-1), 0))
+        i = np.argsort(d, axis=1, kind="stable")[:, :k]
+        idx.append(i)
+        dist.append(np.take_along_axis(d, i, 1))
+    idx, dist = np.concatenate(idx), np.concatenate(dist)
     idx[:, 0] = np.arange(X.shape[0])  # duplicates: the cell itself first
     dist[:, 0] = 0.0
     return idx.astype(np.int64), dist.astype(np.float32)
@@ -483,6 +487,46 @@ def test_cuda_layout_in_chunks_is_the_same(monkeypatch):
     monkeypatch.setenv("ECA_UMAP_CUDA_CHUNK", "1000")
     monkeypatch.setenv("ECA_UMAP_CUDA_WALKS", "2")
     assert np.array_equal(Y, eca_umap.umap(X, knn_indices=idx, knn_dists=dist, n_epochs=100, device="cuda"))
+
+
+multi = pytest.mark.skipif(eca_umap.gpu_count() < 2, reason="needs two CUDA devices")
+
+
+@multi
+@pytest.mark.parametrize("n", [1025, 3000, 20000])
+@pytest.mark.parametrize("nsel", [200_000, 300])  # 300: hard negatives from a window, the adaptive scale
+def test_cuda_several_gpus_give_one_gpus_bits(monkeypatch, n, nsel):
+    # every layout split (the initialization's levels too), 2 to 4 GPUs and another first GPU: one GPU's bits
+    monkeypatch.setenv("ECA_UMAP_CUDA_MULTI_MIN", "0")
+    X, _ = blobs(n, sep=10.0)
+    idx, dist = knn(X, 15)
+
+    def run(devices):
+        return eca_umap.umap(X, knn_indices=idx, knn_dists=dist, n_epochs=200, negative_selection_range=nsel,
+                             device="cuda", devices=devices)
+
+    Y = run(None)
+    assert np.array_equal(Y, run([0]))
+    for k in range(2, min(4, eca_umap.gpu_count()) + 1):
+        assert np.array_equal(Y, run(k)), k
+    assert np.array_equal(Y, run([1, 0]))
+    G = eca_umap.fuzzy_graph(idx, dist, device="cuda")
+    assert np.array_equal(eca_umap.umap(X, graph=G, n_epochs=200, negative_selection_range=nsel, device="cuda"),
+                          eca_umap.umap(X, graph=G, n_epochs=200, negative_selection_range=nsel, device="cuda",
+                                        devices=2))
+
+
+@cuda
+def test_cuda_devices_checked():
+    X, _ = blobs(200)
+    idx, dist = knn(X, 15)
+    for bad in (0, eca_umap.gpu_count() + 1, [], [0, 0], [-1], [eca_umap.gpu_count()]):
+        with pytest.raises(ValueError):
+            eca_umap.umap(X, knn_indices=idx, knn_dists=dist, device="cuda", devices=bad)
+    with pytest.raises(ValueError):
+        eca_umap.umap(X, knn_indices=idx, knn_dists=dist, devices=1)  # device="cpu"
+    assert np.array_equal(eca_umap.umap(X, knn_indices=idx, knn_dists=dist, n_epochs=50, device="cuda", devices=1),
+                          eca_umap.umap(X, knn_indices=idx, knn_dists=dist, n_epochs=50, device="cuda"))
 
 
 @cuda

@@ -58,6 +58,8 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
         uint64_t seed
         int threads, kernel, device
         bint pin
+        const int* devices
+        int n_devices
         int (*check)() noexcept nogil
 
     cdef cppclass Coarse:
@@ -87,6 +89,7 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
     vector[double] alpha_schedule(int n_epochs, double alpha0, cbool good_init) except +
     const char* epoch_kernel_name() except +
     cbool gpu_available(string* info) except +
+    int gpu_count() except +
     void gpu_umap_knn(int64_t n, int k, const void* knn_idx, cbool idx32, const float* knn_dist, cbool fix_self,
                       const float* anchor, const int64_t* sample, int64_t m, const UmapParams& p,
                       float* out) except +
@@ -127,6 +130,10 @@ def gpu_info():
     return bool(ok), info.decode()
 
 
+def cuda_devices():
+    return gpu_count()
+
+
 def fuzzy_graph_csr(const index_t[:, ::1] knn_idx, const float[:, ::1] knn_dist, bint fix_self, int threads,
                     int device=0):
     cdef int64_t n = knn_idx.shape[0]
@@ -147,7 +154,8 @@ def fuzzy_graph_csr(const index_t[:, ::1] knn_idx, const float[:, ::1] knn_dist,
 
 def layout(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, const float[:, ::1] anchor,
            sample, double a, double b, int n_epochs, double gamma, double alpha0, int nsr, int64_t nsel,
-           uint64_t seed, int threads, int kernel, bint pin=True, double init_scale=0.15, int device=0):
+           uint64_t seed, int threads, int kernel, bint pin=True, double init_scale=0.15, int device=0,
+           devices=None):
     cdef int64_t n = ptr.shape[0] - 1
     if n < 1 or idx.shape[0] != w.shape[0] or ptr[0] != 0 or ptr[n] != idx.shape[0]:
         raise ValueError("ptr, idx and w are not a CSR matrix of at least one row")
@@ -159,6 +167,11 @@ def layout(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, c
     p.seed = seed; p.threads = threads; p.kernel = kernel; p.pin = pin; p.device = device
     if threading.current_thread() is threading.main_thread():  # only there do Python's signal handlers run
         p.check = _signals
+    cdef const int[::1] dv
+    if devices is not None:
+        dv = np.ascontiguousarray(devices, dtype=np.intc)
+        p.devices = &dv[0]
+        p.n_devices = dv.shape[0]
     out = np.empty((n, 2), dtype=np.float32)
     cdef float[:, ::1] o = out
     cdef const int64_t[::1] s
@@ -177,7 +190,7 @@ def layout(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, c
 
 def layout_knn(const index_t[:, ::1] knn_idx, const float[:, ::1] knn_dist, bint fix_self,
                const float[:, ::1] anchor, sample, double a, double b, int n_epochs, double gamma, double alpha0,
-               int nsr, int64_t nsel, uint64_t seed, double init_scale):
+               int nsr, int64_t nsel, uint64_t seed, double init_scale, devices=None):
     """umap() on the CUDA device from a kNN table: the graph, its pruning and the layout stay on the device."""
     cdef int64_t n = knn_idx.shape[0]
     cdef int k = knn_idx.shape[1]
@@ -189,6 +202,13 @@ def layout_knn(const index_t[:, ::1] knn_idx, const float[:, ::1] knn_dist, bint
     p.a = a; p.b = b; p.gamma = gamma; p.alpha0 = alpha0; p.n_epochs = n_epochs; p.nsr = nsr; p.nsel = nsel
     p.init_scale = init_scale
     p.seed = seed; p.threads = 1; p.kernel = 0; p.pin = False; p.device = 1
+    if threading.current_thread() is threading.main_thread():
+        p.check = _signals
+    cdef const int[::1] dv
+    if devices is not None:
+        dv = np.ascontiguousarray(devices, dtype=np.intc)
+        p.devices = &dv[0]
+        p.n_devices = dv.shape[0]
     out = np.empty((n, 2), dtype=np.float32)
     cdef float[:, ::1] o = out
     cdef const int64_t[::1] s

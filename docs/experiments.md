@@ -2210,6 +2210,22 @@ random parts, two levels; a layout with chunks of 1000 and two walks per batch t
 of steps 1-2 spent 2.46 s of wall time in the initialization with 0.22 s of CPU time (0.04 s normally; not seen
 in the same run of step 3): a stall of the shared slice, not counted.
 
+- **Step 4, several GPUs of one machine**: `umap(..., device="cuda", devices=k | [ids])`. The layout's rows are split
+  by entry count; every GPU holds all coordinates and its own rows' entries, Adam moments and sampling state, repeats
+  the window sort and the force-ratio sample (same input, same result), moves its own rows, then sends its slice of
+  the new coordinates to the others (`cudaMemcpyPeerAsync`, an event per GPU; the next epoch waits on the others'
+  events). No sum crosses GPUs, so the result is one GPU's. Peers enabled pairwise, the pools' access granted
+  (`cudaMemPoolSetAccess`); buffers free on the device that holds them; the caller's current device restored. Only
+  layouts of 2^20 nodes or more are split (`ECA_UMAP_CUDA_MULTI_MIN`, 0 in the tests). Ctrl-C reaches the GPU path
+  (checked every 50 epochs).
+
+Job 54953332 (asked for 4 RTX 2080 Ti, got 2 nodes of 2: sbatch needs `-N 1`) on the node's 2: the 20 oracle runs on
+1 GPU, on 2 with every layout split and on 2 with the default split all 0.1.3's hashes; tests 53 passed, 1 skipped
+(new: 1025 / 3000 / 20000 nodes x uniform / window negatives, None = [0] = 2 = [1, 0], the graph path, bad
+`devices` raise). Two 2080 Ti are slower than one (kidney_x4, E 1200, 200000 hard negatives: 11.4 -> 15.8 s): GeForce
+cards have no peer access, so every epoch's exchange goes through host memory. Speed is measured on V100 (NVLink),
+L40S and H100.
+
 ## Open
 
 - **Epochs by convergence per run: not done** (owner 2026-12-06). There is no criterion a run can check as it goes
