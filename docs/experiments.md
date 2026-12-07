@@ -2156,6 +2156,38 @@ CORE_POWER.LVL0/1/2_TURBO_LICENSE, r0728, r1828, r2028):
 - Timing pitfall: since 0.1.1, kbench's epochs argument 0 means the initialization alone; it defaulted to 0, so a job
   without it timed no epochs (cancelled before it ran). Its default is now the library's (-1).
 
+## Wheels for glibc 2.17 (CentOS 7, manylinux2014; 2026-12-06)
+
+A user on CentOS 7 (glibc 2.17) could not install the wheels (owner 2026-12-06). Of the released 0.1.3 wheels' needs,
+only `expf@GLIBC_2.27` (the fuzzy graph's weights) is newer than glibc 2.17; the rest is libstdc++ (GLIBCXX_3.4.21,
+CentOS 7 has 3.4.19). The manylinux2014 image's GCC is 10.2, which knows neither `x86-64-v3/v4` nor `znver4`: built
+with it, three of the five CPU kernels would go. `tools/build-wheels.sh manylinux2014` builds in that image with a
+GCC 14 built for glibc 2.17 (Sherlock's gcc/14.2.0 module: its libgomp needs glibc 2.17, it has libstdc++.a), nvcc
+12.8 with that g++ as host compiler, libstdc++ and libgcc linked in. Scripts and outputs:
+`runs/manylinux2014-20261206/` (umap-2014.sh, cpu_cmp.py, cmpjob.sh, cmp-*.out).
+
+- **A crash, fixed**: the first build exported 2,317 libstdc++ symbols, GNU-unique ones among them (locale facet ids),
+  which the dynamic loader merges process-wide whatever RTLD_LOCAL says. In the manylinux2014 image (numpy 2.2.6,
+  scipy 1.16.3), `import eca_umap` then `from scipy.spatial import cKDTree` (which loads CentOS 7's libstdc++) died
+  with `free(): invalid pointer` in `std::locale::_Impl`; scipy first was fine. `-Wl,--exclude-libs,ALL`: 0 unique
+  symbols, 26 exported (PyInit and header template instances), both orders fine. On CentOS 7's own host Python it
+  did not crash (the leiden session saw the same): test in the image. eca-deg and eca-leiden had the same leak
+  (106 unique symbols in their GPU libraries) and took the same fix.
+- **Tests on glibc 2.17** (the image; CPython 3.9 with numpy 2.0.2 / scipy 1.13.1, 3.12 and 3.13 with numpy 2.2.6
+  / scipy 1.16.3): 33 passed, 11 skipped (GPU), 1 failed: `test_fuzzy_graph_matches_umap_learn`, 10 of 9,478
+  weights 1 ulp off (max relative 1.1e-7). glibc 2.17's `expf` differs from 2.27's; the same wheel on glibc 2.41
+  matches the stored weights exactly and passes the whole suite (33 passed, 12 skipped). Built from source on
+  CentOS 7 it would differ the same way.
+- **Against the released manylinux_2_28 wheel**, same node, alternating, umap() end to end, 200 epochs, 4 threads:
+  every CPU layout the same bits (lymph, pbmc_cross, lung_zoom, pansci_kidney), every GPU layout too (A30 MIG slice;
+  3 datasets x 200 / 1200 epochs x default / 700 hard negatives, the same times). Time: EPYC 8224P (znver4 kernel),
+  4 rounds, median ratio 0.996-1.004 (kidney 7.53 vs 7.57 s); EPYC 7543P (znver2 kernel), 2 rounds, +0.4 to +0.8 %
+  (kidney 6.36-6.43 vs 6.40-6.47 s). The release uses Red Hat's GCC 14.2.1, this GCC 14.2.0: the epoch kernels'
+  code differs a little (znver2 602 vs 632 instructions, znver4 597 vs 598), the results do not.
+- pip ranks manylinux_2_28 above manylinux2014 wherever glibc is 2.28 or newer, so those systems keep the general
+  wheels. numpy 2.3 and later have no wheel for glibc 2.17: there `pip install --prefer-binary eca-umap` (or numpy <
+  2.3 first) avoids building numpy from source.
+
 ## 0.1.2 against the gpu branch, as eca-rsi calls it (2026-12-06)
 
 Owner: are the local changes (50f5eec, 319c13e) faster than 0.1.2? `prof013/cmp_one.py`: the kNN table without

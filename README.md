@@ -174,8 +174,10 @@ pytest tests             # with umap-learn 0.6 reference values stored in tests/
 `tools/build-wheels.sh`.
 
 The release wheels come from `tools/build-wheels.sh` (apptainer): `general` builds them in the manylinux_2_28
-image for CPython 3.9 to 3.13; `image` builds one CPython 3.12 wheel in python:3.12-trixie for ECA-RSI's compute
-image, its version marked with the commit (`0.1.1+g<commit>`; `eca_umap.__version__` reports it).
+image for CPython 3.9 to 3.13; `manylinux2014` the same for glibc 2.17 (CentOS 7) in the manylinux2014 image with
+the GCC 13+ at `GCC=<prefix>` (libstdc++ linked in, its symbols hidden); `image` builds one CPython 3.12 wheel in
+python:3.12-trixie for ECA-RSI's compute image, its version marked with the commit (`0.1.1+g<commit>`;
+`eca_umap.__version__` reports it).
 
 ## Changes
 
