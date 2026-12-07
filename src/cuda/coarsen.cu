@@ -132,8 +132,9 @@ __global__ void clear_kernel(i64 m, const i32* list, char* mark) {
 // leftover i is taken, the labelled nodes are the non-leftovers and the leftovers before i. The same result in
 // parallel: (1) each leftover scans its own row (the walk's first step) for the first node labelled at its time: a
 // non-leftover gives its label, an earlier leftover j gives "j's label" (fin = -2 - j); a row with neither needs the
-// walk ("deep", fin = -1). (2) The deep ones walk in node order, one thread, as on the CPU. (3) The others follow
-// their chain of earlier leftovers (it ends at a label or at a deep one).
+// walk ("deep", fin = -1). (2) The deep ones walk, a warp each, all at once: where a walk stops depends only on the
+// graph and on which nodes are leftovers, not on labels, so it stores the same kind of answer (a label, an earlier
+// leftover, or its random part). (3) Every leftover follows its chain of earlier leftovers to a label.
 __device__ __forceinline__ i32 leftover_label(i32 j, const char* left, const i32* lab, const i32* fin) {
     if (!left[j]) return lab[j];
     i32 v = fin[j];
@@ -159,35 +160,73 @@ __global__ void leftover_scan_kernel(i64 m, const i32* list, const i64* ptr, con
     if (f == -1) atomicAdd(ndeep, 1);
 }
 
-__global__ void leftover_walk_kernel(i64 m, const i32* list, const i64* ptr, const i32* idx, i32* lab,
-                                     const char* left, const i32* fin, i32* stack, u64 seed, u32 num_labels,
-                                     i64* rnd) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    i64 r = 0;
-    for (i64 t = 0; t < m; ++t) {
-        const i32 i = list[t];
-        if (fin[i] != -1) continue;
-        i64 sp = 0;
-        stack[sp++] = i;
+// One walk a warp, `ssize` stack entries each (101 * the largest degree + 1, the CPU's bound), warps taking walks
+// t, t + W, ...: each pop's row is read 32 entries at a time, the first hit in row order found by a ballot, the
+// others pushed in row order (the CPU's stack, so the same walk).
+__global__ void leftover_walk_kernel(i64 nd, const i32* deep, const i64* ptr, const i32* idx, const i32* lab,
+                                     const char* left, i32* fin, i32* stacks, i64 ssize, u64 seed, u32 num_labels,
+                                     unsigned long long* rnd) {
+    const i64 w = ((i64)blockIdx.x * blockDim.x + threadIdx.x) >> 5, W = ((i64)gridDim.x * blockDim.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    i32* stack = stacks + w * ssize;
+    for (i64 t = w; t < nd; t += W) {
+        const i32 i = deep[t];
+        if (lane == 0) stack[0] = i;
+        i64 sp = 1;
         bool found = false;
+        i32 res = -1;
         for (int k = 0; k < 100 && !found && sp > 0; ++k) {
+            __syncwarp();
             const i32 cur = stack[--sp];
-            for (i64 e = ptr[cur]; e < ptr[cur + 1]; ++e) {
-                const i32 j = idx[e];
-                if (!left[j] || j < i) { lab[i] = leftover_label(j, left, lab, fin); found = true; break; }
-                stack[sp++] = j;
+            const i64 e1 = ptr[cur + 1];
+            for (i64 eb = ptr[cur]; eb < e1 && !found; eb += 32) {
+                const i64 e = eb + lane;
+                const bool in = e < e1;
+                i32 j = 0;
+                bool hit = false;
+                if (in) {
+                    j = idx[e];
+                    hit = !left[j] || j < i;
+                }
+                const u32 h = __ballot_sync(0xffffffffu, hit), v = __ballot_sync(0xffffffffu, in);
+                if (h) {
+                    const i32 jf = __shfl_sync(0xffffffffu, j, __ffs(h) - 1);
+                    res = left[jf] ? -2 - jf : lab[jf];
+                    found = true;
+                } else {
+                    if (in) stack[sp + lane] = j;
+                    sp += __popc(v);
+                }
             }
         }
-        if (!found) { lab[i] = (i32)below((u32)mix64(seed ^ (u64)i), num_labels); ++r; }
+        if (lane == 0) {
+            if (!found) {
+                res = (i32)below((u32)mix64(seed ^ (u64)i), num_labels);
+                atomicAdd(rnd, 1ULL);
+            }
+            fin[i] = res;
+        }
+        __syncwarp();
     }
-    *rnd = r;
+}
+
+struct IsDeep {
+    const i32* fin;
+    __device__ bool operator()(i32 i) const { return fin[i] == -1; }
+};
+
+__global__ void maxdeg_kernel(i64 n, const i64* ptr, unsigned long long* out) {
+    const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long d = i < n ? (unsigned long long)(ptr[i + 1] - ptr[i]) : 0ULL;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) d = max(d, __shfl_xor_sync(0xffffffffu, d, o));
+    if ((threadIdx.x & 31) == 0 && d) atomicMax(out, d);
 }
 
 __global__ void leftover_resolve_kernel(i64 m, const i32* list, i32* lab, const char* left, const i32* fin) {
     const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= m) return;
-    const i32 i = list[t];
-    if (fin[i] != -1) lab[i] = leftover_label(i, left, lab, fin);
+    lab[list[t]] = leftover_label(list[t], left, lab, fin);  // every fin is a label or an earlier leftover now
 }
 
 // summed weights: one (part P, part Q) key per edge, sorted stably (equal keys keep node order, then row order: the
@@ -439,17 +478,32 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, DevCsrD* L, i64 parts, u64 seed) {
             int ndeep = 0;
             newly.to_host(&ndeep, 1);
             if (ndeep) {
-                i64 maxdeg = 0;
+                unsigned long long md = 0;
                 {
-                    std::vector<i64> hp(n + 1);
-                    G.ptr.to_host(hp.data(), n + 1);
-                    for (i64 i = 0; i < n; ++i) maxdeg = std::max(maxdeg, hp[i + 1] - hp[i]);
+                    Dev<unsigned long long> d(1);
+                    CK(cudaMemset(d.p, 0, sizeof(md)));
+                    maxdeg_kernel<<<blocks(n), TPB>>>(n, G.ptr.p, d.p);
+                    d.to_host(&md, 1);
                 }
-                Dev<i32> stack((size_t)(101 * maxdeg + 1));
-                Dev<i64> rnd(1);
-                leftover_walk_kernel<<<1, 1>>>(m, cand.p, G.ptr.p, G.idx.p, lab.p, flag.p, fin.p, stack.p, seed,
-                                               (u32)std::max<i64>(parts, 1), rnd.p);
-                rnd.to_host(&C.random, 1);
+                Dev<i32> deep(ndeep);
+                cub_call([&](void* t, size_t& b) {
+                    return cub::DeviceSelect::If(t, b, cand.p, deep.p, cnt.p, m, IsDeep{fin.p});
+                });
+                // as many walks at once as stacks fit in 1 GB (ECA_UMAP_CUDA_WALKS sets it: tests)
+                const i64 ssize = 101 * (i64)md + 1;
+                i64 W = std::max<i64>(1, ((i64)1 << 30) / (ssize * 4));
+                if (const char* e = std::getenv("ECA_UMAP_CUDA_WALKS")) W = std::max<long long>(1, std::atoll(e));
+                W = std::min<i64>(W, ndeep);
+                const unsigned grid = blocks(32 * W);
+                Dev<i32> stacks((size_t)grid * (TPB / 32) * ssize);  // a stack for every warp of the grid
+                Dev<unsigned long long> rnd(1);
+                CK(cudaMemset(rnd.p, 0, sizeof(unsigned long long)));
+                leftover_walk_kernel<<<grid, TPB>>>(ndeep, deep.p, G.ptr.p, G.idx.p, lab.p, flag.p, fin.p,
+                                                              stacks.p, ssize, seed, (u32)std::max<i64>(parts, 1),
+                                                              rnd.p);
+                unsigned long long r = 0;
+                rnd.to_host(&r, 1);
+                C.random = (i64)r;
             }
             leftover_resolve_kernel<<<blocks(m), TPB>>>(m, cand.p, lab.p, flag.p, fin.p);
             C.outliers = m - C.random;

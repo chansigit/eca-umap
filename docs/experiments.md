@@ -2178,6 +2178,38 @@ Layouts identical bit for bit to 0.1.2's in all 12 cases (Skylake: 0.1.2 ran skx
 default epochs the gain is the graph only, inside the noise except kidney at 16 threads (−2 %); on Skylake-SP the
 generic AVX-512 kernel gives 6 to 16 % (kidney's epochs 36.4 → 31.0 s at 8 threads), pbmc_cross at 8 threads −1 %.
 
+## 0.1.4: 1e7 to 1e8 cells on the GPU, steps 1-3 (2026-12-06)
+
+Owner 2026-12-06: tens of millions to a hundred million cells, several GPUs of one machine in the next version
+(plan: steps 1-6). 0.1.3 held at most ~7.67e7 cells at k 15 (entry counts in int), wrapped a prefix sum at 2^32
+entries (graph.cu wrote out of bounds), and needed ~136 GB of device memory at 1e8. Every step must keep 0.1.3's
+layouts bit for bit; the oracle (`runs/eca-umap-20261203/big/oracle.py`) hashes lung_zoom, pbmc_cross, lymph,
+pansci_kidney and kidney_x4 x 200/1200 epochs x default/700 hard negatives, plus one run with chunks of 1e6 entries
+forced (`ECA_UMAP_CUDA_CHUNK`), on an A30 MIG 1g.6gb slice of the dev partition (job 54948742 and the next).
+
+- **Step 1, 64 bits** (5e38c72): prefix sums over entry counts in 64 bits (`InclusiveScanInit` with an i64 initial
+  value; `InclusiveSum` accumulates in the input type), the `(int)` casts gone from the CUB calls that take 64-bit
+  counts, verbose prints each stage's device memory high-water (`cudaMemPoolAttrUsedMemHigh`).
+- **Step 2, memory** (5e38c72): the symmetric union as a transpose (A's entries sorted stably by column with 32-bit
+  keys, each row merged with its column: no sort of 2m 64-bit keys, no int-only `Flagged`); the kNN table uploaded
+  in blocks of 2^20 rows; `DoubleBuffer` radix sorts; the between-part sums of coarsening in chunks of whole parts
+  (the per-part order of entries is the old one, so the sums are too), the level's weights freed once summed; the
+  pool trims and retries once when an allocation fails. The graph got faster on the way (kidney_x4 0.139 -> 0.089 s).
+- **Step 3, coarsening's serial parts**: the leftover walks run a warp per walk, many walks at a time (stacks
+  sized from the maximum degree, `ECA_UMAP_CUDA_WALKS` bounds the batch), each walk's result the CPU's; the maximum
+  degree computed on the device instead of copying the row pointers back.
+
+| set, E 200 | 0.1.3 total | steps 1-2 | steps 1-3 | level 1 coarsening 0.1.3 / 1-3 | peak (steps 1-3) |
+|---|---|---|---|---|---|
+| pansci_kidney (438,842) | 0.853 s | 0.860 s | 0.859 s | | 0.63 GB |
+| kidney_x4 (1,755,368, 38.7M edges) | 5.015 s | 5.052 s | 4.873 s | 0.315 / 0.149 s | 2.05 GB |
+
+All 25 hashes the same as 0.1.3 after steps 1-2 and after step 3, chunked run included; tests 46 passed, 1 skipped
+(the two new ones: chunks of 7 entries and one walk at a time against the CPU's coarsening on 300 components with
+random parts, two levels; a layout with chunks of 1000 and two walks per batch the same). One chunked pbmc_cross run
+of steps 1-2 spent 2.46 s of wall time in the initialization with 0.22 s of CPU time (0.04 s normally; not seen
+in the same run of step 3): a stall of the shared slice, not counted.
+
 ## Open
 
 - **Epochs by convergence per run: not done** (owner 2026-12-06). There is no criterion a run can check as it goes

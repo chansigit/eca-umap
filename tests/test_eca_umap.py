@@ -446,6 +446,46 @@ def test_cuda_graph_and_coarsening_match_the_cpu():
 
 
 @cuda
+def test_cuda_coarsening_in_chunks_and_walk_batches_matches_the_cpu(monkeypatch):
+    # 300 components of 10 nodes, numbered at random, hubs in at most 30 of them: leftovers whose walks meet an
+    # earlier leftover or nothing (random parts). The summed weights forced into chunks of 7 entries, one walk at a
+    # time: the CPU's result, and the level below (with the sums of this one) too.
+    rng = np.random.default_rng(3)
+    X = (rng.normal(size=(300, 1, 4)) * 1e3 + rng.normal(size=(300, 10, 4))).reshape(3000, 4).astype(np.float32)
+    perm = rng.permutation(3000)
+    G = graph_of(X[perm], k=5)
+    ptr, idx, w = csr_parts(G)
+    C0 = _core._coarsen(ptr, idx, w, None, 30, 1, 1, 0)
+    assert C0["random"] > 0 and C0["outliers"] > C0["random"]
+    for env in ({}, {"ECA_UMAP_CUDA_CHUNK": "7", "ECA_UMAP_CUDA_WALKS": "1"}, {"ECA_UMAP_CUDA_WALKS": "3"}):
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        C1 = _core._coarsen(ptr, idx, w, None, 30, 1, 1, 1)
+        assert np.array_equal(C1["labels"], C0["labels"])
+        for key in ("S", "T"):
+            assert all(np.array_equal(a, b) for a, b in zip(C1[key], C0[key]))
+        assert (C1["random"], C1["outliers"]) == (C0["random"], C0["outliers"])
+        p2, i2, w2 = C0["T"]
+        D0 = _core._coarsen(p2, i2, w2, C0["S"], 8, 2, 1, 0)
+        D1 = _core._coarsen(p2, i2, w2, C0["S"], 8, 2, 1, 1)
+        assert np.array_equal(D1["labels"], D0["labels"])
+        for key in ("S", "T"):
+            assert all(np.array_equal(a, b) for a, b in zip(D1[key], D0[key]))
+        for k in env:
+            monkeypatch.delenv(k)
+
+
+@cuda
+def test_cuda_layout_in_chunks_is_the_same(monkeypatch):
+    X, _ = blobs(5000)
+    idx, dist = knn(X, 15)
+    Y = eca_umap.umap(X, knn_indices=idx, knn_dists=dist, n_epochs=100, device="cuda")
+    monkeypatch.setenv("ECA_UMAP_CUDA_CHUNK", "1000")
+    monkeypatch.setenv("ECA_UMAP_CUDA_WALKS", "2")
+    assert np.array_equal(Y, eca_umap.umap(X, knn_indices=idx, knn_dists=dist, n_epochs=100, device="cuda"))
+
+
+@cuda
 @pytest.mark.parametrize("nsel", [200_000, 700])  # 700: hard negatives from a window, the adaptive scale
 def test_cuda_blobs_are_separated_and_repeat(nsel):
     X, lab = blobs(3000, sep=10.0)
