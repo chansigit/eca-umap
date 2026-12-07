@@ -630,9 +630,9 @@ inline i64 multi_min() {
     return e ? std::atoll(e) : (i64)1 << 20;
 }
 
-// Some pair of the call's GPUs without peer access (GeForce cards, PCIe across CPU sockets: 4 x L40S on sh04-01n12):
-// each GPU's new rows go to pinned host memory and the others copy them from there, instead of cudaMemcpyPeerAsync,
-// which the driver stages slowly (2 L40S slower than 1, 2026-12-07). ECA_UMAP_CUDA_STAGE=1 / 0 forces it / peer copies.
+// Some pair of the call's GPUs without peer access (GeForce cards): each GPU's new rows go to pinned host memory and
+// the others copy them from there, instead of cudaMemcpyPeerAsync, which the driver would stage through the host
+// anyway. ECA_UMAP_CUDA_STAGE=1 / 0 forces it / peer copies (experiments).
 inline bool stage_rows(const std::vector<int>& devs) {
     if (const char* e = std::getenv("ECA_UMAP_CUDA_STAGE")) return std::atoi(e) != 0;
     for (int a : devs)

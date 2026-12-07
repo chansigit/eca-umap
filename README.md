@@ -77,18 +77,31 @@ and baseline x86-64; the fastest one the CPU supports is chosen at run time. `ec
 
 ## GPUs
 
-`device="cuda"` (in `umap` and `fuzzy_graph`) computes on the current CUDA device: from a kNN table the graph,
-the initialization and the layout, from a graph the last two. NVIDIA GPUs from Volta (sm_70) on; the CUDA
-runtime is linked in, so only the driver is needed. `eca_umap.gpu_info()` tells whether the current device
-can run eca-umap and which it is, or why not (an older GPU, or one another process holds in
-exclusive-process mode); `device="cuda"` then stops with the same reason.
+`device="cuda"` (in `umap` and `fuzzy_graph`) computes on the current CUDA device, or on several (`devices=`,
+below): from a kNN table the graph, the initialization and the layout, from a graph the last two. NVIDIA GPUs
+from Volta (sm_70) on; the CUDA runtime is linked in, so only the driver is needed. `eca_umap.gpu_info()` tells
+whether the current device can run eca-umap and which it is, or why not (an older GPU, or one another process
+holds in exclusive-process mode); `device="cuda"` then stops with the same reason.
 
 - The same layout on every GPU, bit for bit, and from run to run. It is not the CPU's layout bit for bit (the
   order of each cell's sums differs) but the same in quality. The graph differs from the CPU's in the last bits
   of a few weights (CUDA's `exp` is not glibc's); the coarsening of the initialization is exactly the CPU's.
 - Device memory comes from a pool of eca-umap's own, kept for the next call: a process holds up to its largest
   call's peak until it exits.
-- Graphs of up to 2^31 - 1 entries (larger ones raise `OverflowError`; the CPU has no such limit).
+- Up to 2^31 - 1 cells, with any number of graph entries (0.1.3 stopped at 2^31 - 1 entries, about 7.7e7 cells
+  with 15 neighbours). 1e8 cells with 15 neighbours (2.4e9 entries, synthetic) needed 57 GB of device memory at
+  the most: one 80 GB card. A level of the initialization's graph that takes more than an eighth of the device
+  waits in host memory while it is not used, so 48 GB cards reach about 6-7e7 cells and 32 GB ones about 4e7.
+- Host memory: give large inputs as a kNN table, int32 or int64 indices with float32 distances, which go up as they
+  are (1e8 x 15 with int32: 12 GB); a scipy graph is copied into int64 / int32 / float32 arrays first (about 60 GB
+  in all at 1e8 cells). The job of the 1e8-cell runs below peaked at 94 GB of host memory, 13 GB of it the
+  inputs.
+- **Several GPUs of one machine**: `devices=k` takes the first k of `eca_umap.gpu_count()`, `devices=[2, 3]` those
+  two. The first builds the graph and the initialization; layouts of 2^20 cells or more are then split over all of
+  them by rows, each GPU holding all the coordinates (8 bytes a cell) and its share of the graph. Any number of the
+  same GPUs gives the same layout, bit for bit. The GPUs trade their new rows every epoch, directly where they have
+  peer access (NVLink, or PCIe as on our L40S node) and through host memory where they do not (GeForce cards: two
+  RTX 2080 Ti were slower than one). The caller's current device is restored.
 
 ## Differences from umap-learn 0.6
 
@@ -154,6 +167,18 @@ start, TorchDR as above; seconds at 200 / 1200 epochs:
 - The layouts are of like quality: cluster purity the same, eca-umap's neighbour preservation a little lower (its
   compact start; lung zoom-in 0.162 against 0.172 at 1200 epochs).
 
+Larger inputs on one 4 x H100 SXM5 node (NVLink), seconds from the kNN table at the default 1200 epochs; the
+inputs are PanSci kidney's kNN table copied 23 and 228 times with the copies wired to each other
+(`bench/lift.py`); every GPU count gave the same layout, bit for bit:
+
+| cells | 1 GPU | 2 GPUs | 4 GPUs |
+|---|---|---|---|
+| 10,093,366 | 14.3 | 9.1 | 6.8 |
+| 100,055,976 | 211 | 147 | 122 |
+
+At 1e8 cells the initialization, on the first GPU, took about 60 s whatever the number of GPUs, the layout after it
+146 / 83 / 54 s.
+
 ## Quality
 
 - **At umap-learn's settings** (`init_scale=1, n_epochs=200`), against umap-learn 0.6 over 10 seeds each on five
@@ -187,6 +212,11 @@ python:3.12-trixie for ECA-RSI's compute image, its version marked with the comm
 
 ## Changes
 
+- **0.1.4**: GPU inputs of any number of graph entries (up to 2^31 - 1 cells), 1e8 cells on one 80 GB card
+  (less device memory throughout, large levels of the initialization waiting in host memory, the
+  coarsening's single-threaded steps made parallel); `devices=` splits a layout over several GPUs of one machine with
+  the same result, bit for bit; `gpu_count()`; Ctrl-C reaches GPU layouts. One GPU gives the same layouts as 0.1.3,
+  bit for bit.
 - **0.1.3**: Intel Skylake-SP runs the generic AVX-512 kernel, faster there than the Skylake-tuned build, which is
   gone (`ECA_UMAP_ARCH=skx` no longer exists): 6 to 16 % at the default epochs (Xeon Gold 5118, 8 threads: PanSci
   kidney 37.4 -> 31.5 s, lymph node 8.57 -> 7.94 s, with `fuzzy_graph`). `fuzzy_graph` transposes in parallel
