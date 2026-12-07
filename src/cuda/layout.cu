@@ -655,11 +655,12 @@ struct Part {
     Dev<int> ok;
     Dev<i32> heavy;
     int n_heavy = 0, etpb = 64;
-    cudaEvent_t done = nullptr;
+    cudaEvent_t done[2] = {nullptr, nullptr};  // this GPU's rows sent, by epoch parity
     Part() = default;
     Part(const Part&) = delete;
     ~Part() {
-        if (done) cudaEventDestroy(done);
+        for (cudaEvent_t e : done)
+            if (e) cudaEventDestroy(e);
     }
 };
 // every GPU of a layout idle before its buffers are freed (copies into one GPU's buffers run on another's stream)
@@ -852,7 +853,8 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
             if (P.n_heavy) heavy_list_kernel<<<blocks(P.rn), TPB>>>(P.rn, flag.p, pos.p, P.heavy.p);
         }
         P.etpb = epoch_block();
-        if (D > 1) CK(cudaEventCreateWithFlags(&P.done, cudaEventDisableTiming));
+        if (D > 1)
+            for (cudaEvent_t& e : P.done) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
         P.cur = P.xy.p;
         P.nxt = P.out.p;
     }
@@ -891,9 +893,12 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
             Part& P = parts[d];
             if (D > 1) {
                 CK(cudaSetDevice(P.dev));
-                if (ep > 1)  // the other GPUs' rows of the last epoch have arrived
+                // the other GPUs' rows of the last epoch have arrived (and their last epoch no longer reads the
+                // buffer this one's rows go to): the last epoch's events, not this one's, which the GPUs before d
+                // have recorded already (waiting on those ran the GPUs one after another)
+                if (ep > 1)
                     for (int e = 0; e < D; ++e)
-                        if (e != d) CK(cudaStreamWaitEvent(0, parts[e].done, 0));
+                        if (e != d) CK(cudaStreamWaitEvent(0, parts[e].done[par ^ 1], 0));
             }
             float2 *cur = P.cur, *nxt = P.nxt;
             if (window) {
@@ -935,7 +940,7 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
                     if (e != d && P.rn)
                         CK(cudaMemcpyPeerAsync(parts[e].nxt + P.r0, parts[e].dev, nxt + P.r0, P.dev,
                                                P.rn * sizeof(float2), 0));
-                CK(cudaEventRecord(P.done, 0));
+                CK(cudaEventRecord(P.done[par], 0));
             }
         }
         for (Part& P : parts) std::swap(P.cur, P.nxt);
@@ -948,7 +953,7 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     }
     if (D > 1) {
         CK(cudaSetDevice(dev0));
-        for (int e = 1; e < D; ++e) CK(cudaStreamWaitEvent(0, parts[e].done, 0));
+        for (int e = 1; e < D; ++e) CK(cudaStreamWaitEvent(0, parts[e].done[(E - 1) & 1], 0));
     }
     CK(cudaGetLastError());
     CK(cudaMemcpy(xy, parts[0].cur, n * sizeof(float2), cudaMemcpyDeviceToHost));

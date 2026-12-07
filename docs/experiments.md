@@ -2258,6 +2258,30 @@ Job 54953332 (asked for 4 RTX 2080 Ti, got 2 nodes of 2: sbatch needs `-N 1`) on
 cards have no peer access, so every epoch's exchange goes through host memory. Speed is measured on V100 (NVLink),
 L40S and H100.
 
+Job 54954795, 4 x L40S (sh04-01n12, every pair `SYS`: PCIe across the CPUs' interconnect), the same build: the 20
+oracle hashes 0.1.3's on 1 GPU, on 4 with every layout split and on 2 (60 of 60); tests 53 passed, 1 skipped. The
+lifted kidney m23 (`bench/lift.py`: 10,093,366 nodes, 237.6M entries after pruning, 1200 epochs):
+
+| GPUs | total | epochs | sha256 |
+|---|---|---|---|
+| 1 | 40.56 s | 38.16 s | 558fee49... |
+| 2 | 48.76 s | 46.36 s | the same |
+| 4 | 65.30 s | 62.75 s | the same |
+
+More GPUs were slower: each GPU waited on the others' "rows sent" events of the *current* epoch, which the GPUs
+before it in the host's loop had already recorded, so GPU d started an epoch only after GPUs 0 .. d-1 had finished it
+and sent their rows: the GPUs ran one after another, plus the copies. Fixed (s4): two events per GPU by epoch parity,
+each GPU waits on the others' events of the last epoch (their rows have arrived, and their last epoch no longer reads
+the buffer its own rows go to). Same data dependencies, so the same bits.
+
+Device memory high-water by stage on m23 (1 GPU, the pool's `UsedMemHigh`, reset after each stage): graph 3.88 GB,
+pruning 4.06, coarsening level 1 9.41, level 2 11.59 (the peak), level 3 6.97, levels 4-7 4.3-4.7, layout 4.60. The
+coarse levels shrink slowly in entries (level 1: 2,523,341 parts, 217.6M entries; level 2: 630,835, 49.9M), and the
+summed weights' chunks take up to 4 GB whatever n is. At level 2's coarsening the device holds the pruned graph
+(1.98 GB, not read until level 1's expansion), level 1's transition graph (1.76 GB) and summed weights (2.63 GB, in
+double), the chunk buffers and level 2's sums: about 8 GB that grow with n, so ~80 GB at 1e8, an 80 GB card's
+whole memory. Step 5 starts from these numbers and the H100 job's at 1e8.
+
 ## Open
 
 - **Epochs by convergence per run: not done** (owner 2026-12-06). There is no criterion a run can check as it goes
