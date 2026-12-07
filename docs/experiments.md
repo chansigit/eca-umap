@@ -2296,6 +2296,66 @@ whole memory. Step 5 starts from these numbers and the H100 job's at 1e8.
   entries, and the coarsening's sums streamed to the host. 48 GB cards take about 6-7e7 nodes; V100 32 GB about
   4e7.
 
+- **Still one GPU after another (s7, job 55022258, the same 4 x L40S node).** s4 (the event fix) left the times as
+  they were (m23: 40.58 / 48.75 / 62.05 s on 1 / 2 / 4 GPUs). s7 added the epoch phases timed by events on each GPU
+  (`ECA_UMAP_CUDA_PHASES=1`, every tenth epoch) and an exchange through pinned host memory for GPUs without peer
+  access (`ECA_UMAP_CUDA_STAGE`): each GPU copies its new rows to the host, the others copy them from there next
+  epoch. The node has peer access after all (`SYS` in `nvidia-smi topo` is the path, not its absence), so the
+  default was the peer copies and both runs measured them. Oracle 60 of 60 hashes 0.1.3's, tests 53 passed, 1 skipped
+  (both exchanges). m23, the top level's 1200 epochs, ms per epoch:
+
+  | GPUs | window sort | move | send | epoch, measured | wall |
+  |---|---|---|---|---|---|
+  | 1 | 2.96 | 28.83 | - | 31.80 | 40.53 s |
+  | 2 | 3.0 | 14.5 | 1.8 | 38.65 | 48.73 s |
+  | 4 | 3.0 | 7.3 | 2.7 | 49.56 | 62.04 s |
+
+  The moves split as they should and the sends run at ~22 GB/s (20 MB a GPU), but an epoch took the sum of every
+  GPU's phases (2 x 19.3, about 4 x 13.0): the GPUs still ran in turn. The CUDA programming guide (3.4.2.1): a copy
+  between two devices in the legacy NULL stream does not start until all commands issued to either device before it
+  have completed, and runs to completion before any later command on either device starts. So GPU 0's copy to GPU 1
+  waited for GPU 1's epoch and held up GPU 1's next one, and back. Fix (s8): with several GPUs each runs its epochs
+  on a stream of its own created non-blocking (the set-up on stream 0 synchronized first), the last copies waited on
+  that stream; the order of work on each GPU and the events between them are the same, so the bits are too.
+- **s8 on 4 x H100 SXM5** (job 54954798, sh04-01n01, NVLink between every pair): the 20 oracle hashes 0.1.3's on 1
+  GPU, on 4 with every layout split and on 2 (60 of 60); tests 53 passed, 1 skipped. Top level, 1200 epochs, ms per
+  epoch (window sort, move, send; the epoch as measured), wall s from the kNN table:
+
+  | input | GPUs | sort | move | send | epoch | initialization | layout | wall |
+  |---|---|---|---|---|---|---|---|---|
+  | m23 (10.1M nodes, 237.6M edges) | 1 | 1.38 | 8.84 | - | 10.23 | | | 14.32 |
+  | | 2 | 1.39 | 4.43 | 0.11 | 5.95 | | | 9.11 |
+  | | 4 | 1.39 | 2.22 | 0.17-0.31 | 3.94 | | | 6.82 |
+  | m228 (100,055,976 nodes, 2.36e9 edges) | 1 | 14.57 | 106.81 | - | 121.46 | 61.6 s | 145.8 s | 210.93 |
+  | | 2 | 14.6 | 53.4 | 1.1-1.2 | 69.31 | 58.7 s | 83.4 s | 146.73 |
+  | | 4 | 14.6 | 26.7 | 1.6-3.1 | 44.53 | 63.6 s | 53.8 s | 122.07 |
+
+  Every GPU count gives the same layout (m23 558fee49..., m228 f1efc627...). The epochs now take the sum of one GPU's
+  phases: the GPUs run side by side. 1e8 on one 80 GB card: device peak 57.4 GB (level 2's coarsening; graph 38.5,
+  pruning 40.2, level 1 55.8, the final layout 45.5), the step 5 estimate was ~60. Every level from 1 to 4 parked
+  its graph (more than 10 GB each), and bringing them back took 9.2 s of the 61.6 s initialization (pageable host
+  memory, 5-9 GB/s); the coarsening itself 43.3 s, of it 8.5 s at level 5, where 97,710 parts still have 979M
+  edges: the lift's copies are wired at random, so its coarse levels keep most of their edges (level 3: 1.56M parts,
+  1.43e9 edges). A real atlas shrinks faster; Tahoe-100M's own kNN table is the next run.
+
+  The plan's two measured choices: **sending while computing, not done** (the sends are 3-7 % of an epoch on NVLink,
+  under the 15 % mark); **the window sort split across GPUs**: each GPU's repeated sort is 33-35 % of a 4-GPU epoch
+  on the H100s (over the 25 % mark), but **not done** either: what a split could save is much less than the sort.
+  Every GPU needs the whole sorted array (a row's negatives come from a window around its rank anywhere in it), and
+  its rows' ranks. The cheapest split found: each GPU computes all keys and a histogram per GPU's rows (whole passes,
+  kept), builds the sorted positions of its share of the buckets and copies that range to the others (8 bytes a node,
+  600 MB out and in per GPU per epoch at 1e8 x 4, ~2 ms on NVLink), and ranks its own rows from the histograms and a
+  sort of its rows. About 8-10 ms of passes and copies against 14.6: ~5 s of the 122 s at 1e8 x 4 (4-5 %), a sort
+  with two orders to keep equal to the single GPU's, and slower than now over PCIe (the L40S node's 22 GB/s moves the
+  same bytes in ~27 ms). The initialization is the larger share at 4 GPUs (52 % of the m228 wall, on one GPU).
+- **Quality at 1e7** (plan: the lift against kidney itself; `big/q1e7.py`, dev A30 slice, job 55033204): kidney's
+  layout by s7 (4.1 s) and m23's by s4 on the L40S (s7's the same hash), metrics on 100,000 sampled nodes
+  each. purity 0.902 / 0.897 (kidney / m23), centroid rho 0.380 / 0.492, knn 0.0224 / 0.0010 (m23: exact node; the
+  copies are alike, so no layout can tell them apart), knn with each node taken as its original cell 0.0224 / 0.0160
+  (a node's 14 nearest in 2D include copies of itself and of its neighbours' copies, which this misses), span
+  15.1 / 7.4 (23 times the nodes in about a quarter of the area at the same forces), far 0 / 0. The clusters are as
+  pure; nothing is lost at 1e7 beyond what the copies make unmeasurable.
+
 ## Open
 
 - **Epochs by convergence per run: not done** (owner 2026-12-06). There is no criterion a run can check as it goes

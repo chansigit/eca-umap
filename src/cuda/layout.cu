@@ -630,6 +630,36 @@ inline i64 multi_min() {
     return e ? std::atoll(e) : (i64)1 << 20;
 }
 
+// Some pair of the call's GPUs without peer access (GeForce cards, PCIe across CPU sockets: 4 x L40S on sh04-01n12):
+// each GPU's new rows go to pinned host memory and the others copy them from there, instead of cudaMemcpyPeerAsync,
+// which the driver stages slowly (2 L40S slower than 1, 2026-12-07). ECA_UMAP_CUDA_STAGE=1 / 0 forces it / peer copies.
+inline bool stage_rows(const std::vector<int>& devs) {
+    if (const char* e = std::getenv("ECA_UMAP_CUDA_STAGE")) return std::atoi(e) != 0;
+    for (int a : devs)
+        for (int b : devs) {
+            int ok = 0;
+            if (a != b && (cudaDeviceCanAccessPeer(&ok, a, b) != cudaSuccess || !ok)) {
+                cudaGetLastError();
+                return true;
+            }
+        }
+    return false;
+}
+
+// ECA_UMAP_CUDA_PHASES=1 (experiments): every tenth epoch timed by events on each GPU, the mean pull, window sort,
+// move and send printed at the end
+inline bool time_phases() {
+    const char* e = std::getenv("ECA_UMAP_CUDA_PHASES");
+    return e && std::atoi(e) != 0;
+}
+
+struct PinnedRows {  // two n-row buffers (by epoch parity) in pinned host memory, every GPU's
+    float2* p = nullptr;
+    ~PinnedRows() {
+        if (p) cudaFreeHost(p);
+    }
+};
+
 // one GPU's share of a layout (gpu_layout_dev)
 struct Part {
     int dev = 0;
@@ -655,12 +685,16 @@ struct Part {
     Dev<int> ok;
     Dev<i32> heavy;
     int n_heavy = 0, etpb = 64;
+    cudaStream_t s = nullptr;                   // several GPUs: the epochs' stream (non-blocking), else stream 0
     cudaEvent_t done[2] = {nullptr, nullptr};  // this GPU's rows sent, by epoch parity
+    std::vector<cudaEvent_t> tev;               // ECA_UMAP_CUDA_PHASES: five per timed epoch
     Part() = default;
     Part(const Part&) = delete;
     ~Part() {
         for (cudaEvent_t e : done)
             if (e) cudaEventDestroy(e);
+        for (cudaEvent_t e : tev) cudaEventDestroy(e);
+        if (s) cudaStreamDestroy(s);
     }
 };
 // every GPU of a layout idle before its buffers are freed (copies into one GPU's buffers run on another's stream)
@@ -775,11 +809,13 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     }
     // the rows of each GPU: boundaries at equal shares of the entries
     std::vector<i64> rb(D + 1), eb(D + 1);
+    bool staged = false;
     if (D == 1) {
         rb = {0, n};
         eb = {0, nnz};
     } else {
         enable_peers(devs);
+        staged = stage_rows(devs);
         Dev<i64> d_rb(D + 1), d_eb(D + 1);
         split_kernel<<<1, 64>>>(n, g.ptr.p, D, d_rb.p, d_eb.p);
         d_rb.to_host(rb.data(), D + 1);
@@ -792,6 +828,10 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
     // rows above HEAVY entries get a block each (none in a kNN graph's top level, a few in coarse levels)
     constexpr i64 HEAVY = 256;
     std::vector<Part> parts(D);
+    PinnedRows host;
+    if (staged) CK(cudaHostAlloc((void**)&host.p, 2 * n * sizeof(float2), cudaHostAllocPortable));
+    float2* hrows[2] = {host.p, host.p ? host.p + n : nullptr};
+    const bool phases = time_phases();
     SyncAll sync_all{&devs};  // destroyed first: no peer copy still in flight when the buffers go
     for (int d = 0; d < D; ++d) {
         Part& P = parts[d];
@@ -853,8 +893,18 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
             if (P.n_heavy) heavy_list_kernel<<<blocks(P.rn), TPB>>>(P.rn, flag.p, pos.p, P.heavy.p);
         }
         P.etpb = epoch_block();
-        if (D > 1)
+        if (D > 1) {
             for (cudaEvent_t& e : P.done) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+            // not the legacy stream: a copy there between two GPUs waits for all earlier work on both and holds up
+            // all later work on both, so the GPUs ran one after another (4 x L40S, 2026-12-07); a non-blocking
+            // stream does not wait for stream 0, hence the synchronize after the set-up above
+            CK(cudaStreamCreateWithFlags(&P.s, cudaStreamNonBlocking));
+            CK(cudaDeviceSynchronize());
+        }
+        if (phases) {
+            P.tev.resize(5 * ((E - 1) / 10 + 1));
+            for (cudaEvent_t& e : P.tev) CK(cudaEventCreate(&e));
+        }
         P.cur = P.xy.p;
         P.nxt = P.out.p;
     }
@@ -891,6 +941,8 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
         const int par = ep & 1;
         for (int d = 0; d < D; ++d) {
             Part& P = parts[d];
+            cudaStream_t s = P.s;
+            cudaEvent_t* T = phases && ep % 10 == 5 ? &P.tev[5 * (ep / 10)] : nullptr;
             if (D > 1) {
                 CK(cudaSetDevice(P.dev));
                 // the other GPUs' rows of the last epoch have arrived (and their last epoch no longer reads the
@@ -898,24 +950,32 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
                 // have recorded already (waiting on those ran the GPUs one after another)
                 if (ep > 1)
                     for (int e = 0; e < D; ++e)
-                        if (e != d) CK(cudaStreamWaitEvent(0, parts[e].done[par ^ 1], 0));
+                        if (e != d) CK(cudaStreamWaitEvent(s, parts[e].done[par ^ 1], 0));
             }
+            if (T) CK(cudaEventRecord(T[0], s));
+            if (staged && ep > 1)  // the other GPUs' rows of the last epoch, from the host
+                for (int e = 0; e < D; ++e)
+                    if (e != d && parts[e].rn)
+                        CK(cudaMemcpyAsync(P.cur + parts[e].r0, hrows[par ^ 1] + parts[e].r0,
+                                           parts[e].rn * sizeof(float2), cudaMemcpyHostToDevice, s));
+            if (T) CK(cudaEventRecord(T[1], s));
             float2 *cur = P.cur, *nxt = P.nxt;
             if (window) {
-                key_kernel<<<blocks(n), TPB>>>(n, cur, P.steps.p, ep, P.key.p, P.mm.p);
-                whist_kernel<<<hist_blocks, TPB>>>(n, B, P.key.p, P.mm.p, P.hist.p, par, P.ctr.p);
-                wpass_kernel<false><<<(unsigned)tiles, TPB>>>(n, B, ep, P.key.p, P.mm.p, nullptr, nullptr, P.hist.p, par,
+                key_kernel<<<blocks(n), TPB, 0, s>>>(n, cur, P.steps.p, ep, P.key.p, P.mm.p);
+                whist_kernel<<<hist_blocks, TPB, 0, s>>>(n, B, P.key.p, P.mm.p, P.hist.p, par, P.ctr.p);
+                wpass_kernel<false><<<(unsigned)tiles, TPB, 0, s>>>(n, B, ep, P.key.p, P.mm.p, nullptr, nullptr, P.hist.p, par,
                                                               P.ctr.p, P.status.p, tiles, P.b1.p, P.v1.p, nullptr,
                                                               nullptr, nullptr, nullptr, nullptr);
-                wpass_kernel<true><<<(unsigned)tiles, TPB>>>(n, B, ep, nullptr, nullptr, P.b1.p, P.v1.p, P.hist.p, par,
+                wpass_kernel<true><<<(unsigned)tiles, TPB, 0, s>>>(n, B, ep, nullptr, nullptr, P.b1.p, P.v1.p, P.hist.p, par,
                                                              P.ctr.p, P.status.p, tiles, nullptr, nullptr, cur, P.rank.p,
                                                              P.sorted.p, fr ? P.porder.p : nullptr, P.mm.p);
                 if (fr) {
-                    fr_sample_kernel<<<128, 1>>>(n, Reff, cur, P.porder.p, P.steps.p, ep, p.a, p.b, p.gamma, P.lr.p,
+                    fr_sample_kernel<<<128, 1, 0, s>>>(n, Reff, cur, P.porder.p, P.steps.p, ep, p.a, p.b, p.gamma, P.lr.p,
                                                  P.ok.p);
-                    fr_update_kernel<<<1, 128>>>(P.lr.p, P.ok.p, P.state.p);
+                    fr_update_kernel<<<1, 128, 0, s>>>(P.lr.p, P.ok.p, P.state.p);
                 }
             }
+            if (T) CK(cudaEventRecord(T[2], s));
             A.r0 = P.r0;
             A.rn = P.rn;
             A.ptr = P.ptr;
@@ -928,40 +988,76 @@ void gpu_layout_dev(const DevCsr& g, float* xy, const LayoutParams& p) {
             const i32* rank = window ? P.rank.p : nullptr;
             if (P.rn) {
                 const unsigned nb = (unsigned)(((i64)G * P.rn + P.etpb - 1) / P.etpb);
-#define EU_K(g, u) if (G == g && U == u) epoch_warp_kernel<g, u><<<nb, P.etpb>>>(A, ep, cur, nxt, P.mv.p, neg, rank); else
+#define EU_K(g, u) if (G == g && U == u) epoch_warp_kernel<g, u><<<nb, P.etpb, 0, s>>>(A, ep, cur, nxt, P.mv.p, neg, rank); else
                 EU_K(16, 2) EU_K(16, 1) EU_K(32, 2) EU_K(32, 1) EU_K(8, 2) EU_K(8, 1)
                 throw std::invalid_argument("ECA_UMAP_CUDA_LANES / ECA_UMAP_CUDA_UNROLL: no such kernel");
 #undef EU_K
                 if (P.n_heavy)
-                    epoch_heavy_kernel<<<P.n_heavy, TPB>>>(A, ep, P.heavy.p, cur, nxt, P.mv.p, neg, rank);
+                    epoch_heavy_kernel<<<P.n_heavy, TPB, 0, s>>>(A, ep, P.heavy.p, cur, nxt, P.mv.p, neg, rank);
             }
-            if (D > 1) {  // this GPU's new rows to every other GPU
-                for (int e = 0; e < D; ++e)
-                    if (e != d && P.rn)
-                        CK(cudaMemcpyPeerAsync(parts[e].nxt + P.r0, parts[e].dev, nxt + P.r0, P.dev,
-                                               P.rn * sizeof(float2), 0));
-                CK(cudaEventRecord(P.done[par], 0));
+            if (T) CK(cudaEventRecord(T[3], s));
+            if (D > 1) {  // this GPU's new rows to every other GPU, or to the host for them
+                if (staged) {
+                    if (P.rn)
+                        CK(cudaMemcpyAsync(hrows[par] + P.r0, nxt + P.r0, P.rn * sizeof(float2),
+                                           cudaMemcpyDeviceToHost, s));
+                } else {
+                    for (int e = 0; e < D; ++e)
+                        if (e != d && P.rn)
+                            CK(cudaMemcpyPeerAsync(parts[e].nxt + P.r0, parts[e].dev, nxt + P.r0, P.dev,
+                                                   P.rn * sizeof(float2), s));
+                }
+                CK(cudaEventRecord(P.done[par], s));
             }
+            if (T) CK(cudaEventRecord(T[4], s));
         }
         for (Part& P : parts) std::swap(P.cur, P.nxt);
         if (ep % 50 == 0) {
             if (D > 1) CK(cudaSetDevice(dev0));
             CK(cudaEventSynchronize(mark));
-            CK(cudaEventRecord(mark, 0));
+            CK(cudaEventRecord(mark, parts[0].s));
             poll_interrupt();
         }
     }
     if (D > 1) {
         CK(cudaSetDevice(dev0));
-        for (int e = 1; e < D; ++e) CK(cudaStreamWaitEvent(0, parts[e].done[(E - 1) & 1], 0));
+        for (int e = 1; e < D; ++e) {
+            CK(cudaStreamWaitEvent(parts[0].s, parts[e].done[(E - 1) & 1], 0));
+            if (staged && parts[e].rn)
+                CK(cudaMemcpyAsync(parts[0].cur + parts[e].r0, hrows[(E - 1) & 1] + parts[e].r0,
+                                   parts[e].rn * sizeof(float2), cudaMemcpyHostToDevice, parts[0].s));
+        }
+        CK(cudaStreamSynchronize(parts[0].s));
     }
     CK(cudaGetLastError());
     CK(cudaMemcpy(xy, parts[0].cur, n * sizeof(float2), cudaMemcpyDeviceToHost));
     if (vb) {
         std::string what = "cuda epochs (" + std::to_string(G) + " lanes per node, " + std::to_string(U) +
                            " rounds per step, " + std::to_string(n_heavy) + " heavy rows";
-        if (D > 1) what += ", " + std::to_string(D) + " GPUs";
+        if (D > 1) what += ", " + std::to_string(D) + " GPUs" + (staged ? " through the host" : "");
         report((what + ")").c_str(), t1);
+    }
+    if (phases) {
+        for (const Part& P : parts) {
+            CK(cudaSetDevice(P.dev));
+            CK(cudaDeviceSynchronize());
+            double ms[4] = {0, 0, 0, 0};
+            int k = 0;
+            for (size_t i = 0; i + 5 <= P.tev.size(); i += 5) {
+                if ((i / 5) * 10 + 5 >= (size_t)E) break;  // epoch (i / 5) * 10 + 5 not run
+                for (int j = 0; j < 4; ++j) {
+                    float t = 0;
+                    CK(cudaEventElapsedTime(&t, P.tev[i + j], P.tev[i + j + 1]));
+                    ms[j] += t;
+                }
+                ++k;
+            }
+            if (k)
+                std::fprintf(stderr, "eca-umap: GPU %d: per epoch pull %.3f, window sort %.3f, move %.3f, send %.3f ms"
+                             " (%d epochs timed; epochs overall %.3f ms)\n", P.dev, ms[0] / k, ms[1] / k, ms[2] / k,
+                             ms[3] / k, k, 1e3 * (clock_now().wall - t1.wall) / (E - 1));
+        }
+        CK(cudaSetDevice(dev0));
     }
 }
 

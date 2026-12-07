@@ -509,9 +509,12 @@ def test_cuda_several_gpus_give_one_gpus_bits(monkeypatch, n, nsel):
 
     Y = run(None)
     assert np.array_equal(Y, run([0]))
-    for k in range(2, min(4, eca_umap.gpu_count()) + 1):
-        assert np.array_equal(Y, run(k)), k
-    assert np.array_equal(Y, run([1, 0]))
+    for stage in ("0", "1"):  # peer copies (where the GPUs have peer access) and rows through the host
+        monkeypatch.setenv("ECA_UMAP_CUDA_STAGE", stage)
+        for k in range(2, min(4, eca_umap.gpu_count()) + 1):
+            assert np.array_equal(Y, run(k)), (stage, k)
+        assert np.array_equal(Y, run([1, 0])), stage
+    monkeypatch.delenv("ECA_UMAP_CUDA_STAGE")
     G = eca_umap.fuzzy_graph(idx, dist, device="cuda")
     assert np.array_equal(eca_umap.umap(X, graph=G, n_epochs=200, negative_selection_range=nsel, device="cuda"),
                           eca_umap.umap(X, graph=G, n_epochs=200, negative_selection_range=nsel, device="cuda",
