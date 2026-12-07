@@ -412,7 +412,9 @@ struct DevCoarse {
 };
 
 // G: the level's layout graph; L: the summed weights of the level above (null at the top level), freed once used.
-DevCoarse gpu_coarsen_dev(const DevCsr& G, DevCsrD* L, i64 parts, u64 seed) {
+// park: G is moved to the host (and emptied) as soon as the coarsening no longer reads it (0.1.4 step 5): below the
+// top before the summed weights (they read the level above's sums), at the top after them (they read G's weights)
+DevCoarse gpu_coarsen_dev(DevCsr& G, DevCsrD* L, i64 parts, u64 seed, Csr* park) {
     const i64 n = G.n;
     DevCoarse C;
     C.parts = parts;
@@ -510,6 +512,10 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, DevCsrD* L, i64 parts, u64 seed) {
         }
     }
 
+    if (park && !top) {
+        *park = download(G);
+        G = DevCsr();
+    }
     // summed weights S = R^T W R, a chunk of parts at a time
     const int qbits = nbits(parts);
     {
@@ -645,6 +651,10 @@ DevCoarse gpu_coarsen_dev(const DevCsr& G, DevCsrD* L, i64 parts, u64 seed) {
         key = Dev<u64>(); key2 = Dev<u64>(); val = Dev<double>(); val2 = Dev<double>();
         rlen = Dev<int>(); roff = Dev<int>(); byp = Dev<i32>(); eoff = Dev<i64>();
         if (!top) *L = DevCsrD();  // the level above's sums are not needed any more
+        if (park && top) {
+            *park = download(G);
+            G = DevCsr();
+        }
         C.S.n = parts;
         C.S.nnz = ns_all;
         C.S.ptr = Dev<i64>(parts + 1);
@@ -701,7 +711,7 @@ Coarse gpu_coarsen(const Csr& G, const CsrD* L, i64 parts, u64 seed) {
         l.idx = Dev<i32>(L->idx.data(), L->idx.size());
         l.w = Dev<double>(L->w.data(), L->w.size());
     }
-    DevCoarse D = gpu_coarsen_dev(g, L ? &l : nullptr, parts, seed);
+    DevCoarse D = gpu_coarsen_dev(g, L ? &l : nullptr, parts, seed, nullptr);
     Coarse C;
     C.parts = parts;
     C.iterations = D.iterations;

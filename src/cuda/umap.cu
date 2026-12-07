@@ -134,23 +134,36 @@ DevCsr prune_dev(const DevCsr& f, float thr, std::vector<char>& isolated) {
     return g;
 }
 
+// A level's graph waits on the host from the point its coarsening stops reading it until its expansion (the deeper
+// levels and its parts' layout run without it) when it takes more than an eighth of the device: at 1e8 nodes the
+// pruned graph is ~20 GB and level 1's ~18 GB of the ~80 GB level 2's coarsening would hold with both (1e7 measured:
+// docs/experiments.md, 0.1.4 step 5). ECA_UMAP_CUDA_PARK=1 / 0: every level / none (tests).
+bool park_graph(const DevCsr& G) {
+    if (const char* e = std::getenv("ECA_UMAP_CUDA_PARK")) return std::atoi(e) != 0;
+    size_t fr = 0, tot = 0;
+    CK(cudaMemGetInfo(&fr, &tot));
+    return 8 * (size_t)(G.n + 1 + G.nnz) * 8 > tot;  // 8 bytes a row and an entry, eight times
+}
+
 // init.cpp's level() with the level's graph G (and the sums L of the level above) on the device
-std::vector<float> level_dev(const DevCsr& G, DevCsrD&& L, bool top, const std::vector<float>& D, const Sampled& S,
+std::vector<float> level_dev(DevCsr& G, DevCsrD&& L, bool top, const std::vector<float>& D, const Sampled& S,
                              double a, double b, i64 approx, int epochs, int depth, const InitParams& p) {
-    const i64 n = G.n;
+    const i64 n = G.n, nnz = G.nnz;  // G may be parked below
     if (n <= BASE_THRESHOLD) return base_case(download(G), D, S, depth);
     const i64 parts = level_parts(n, approx);
     const u64 lseed = level_seed(p.seed, depth);
     const bool vb = verbose();
     char buf[128];
     Clock t = clock_now();
-    DevCoarse C = gpu_coarsen_dev(G, top ? nullptr : &L, parts, lseed);
+    Csr parked;
+    const bool park = park_graph(G);
+    DevCoarse C = gpu_coarsen_dev(G, top ? nullptr : &L, parts, lseed, park ? &parked : nullptr);
     L = DevCsrD();  // the level above's sums are not needed any more
     std::vector<i32> labels(n);
     C.labels.to_host(labels.data(), n);
     if (vb) {
         std::snprintf(buf, sizeof buf, "level %d: coarsen %lld nodes (%lld edges) into %lld parts (cuda)", depth,
-                      (long long)n, (long long)G.nnz, (long long)parts);
+                      (long long)n, (long long)nnz, (long long)parts);
         report(buf, t);
         std::snprintf(buf, sizeof buf, "level %d: coarsen", depth);
         report_mem(buf);
@@ -174,6 +187,16 @@ std::vector<float> level_dev(const DevCsr& G, DevCsrD&& L, bool top, const std::
                       (long long)parts, (long long)C.T.nnz, epochs);
         report(buf, t);
     }
+    C.T = DevCsr();  // the expansion needs the labels, not the parts' graph
+    if (park) {
+        t = clock_now();
+        G = upload(parked);
+        parked = Csr();
+        if (vb) {
+            std::snprintf(buf, sizeof buf, "level %d: graph back from the host", depth);
+            report(buf, t);
+        }
+    }
     t = clock_now();
     std::vector<double> ex(2 * n);
     {
@@ -195,7 +218,7 @@ std::vector<float> level_dev(const DevCsr& G, DevCsrD&& L, bool top, const std::
 }
 
 // the steps of umap() after the pruning, on the pruned graph g (device)
-void umap_dev(const DevCsr& g, const std::vector<char>& isolated, const float* anchor, const i64* sample, i64 m,
+void umap_dev(DevCsr& g, const std::vector<char>& isolated, const float* anchor, const i64* sample, i64 m,
               const UmapParams& p, int E, float* out) {
     const i64 n = g.n;
     const bool vb = verbose();
@@ -230,7 +253,8 @@ void umap_dev(const DevCsr& g, const std::vector<char>& isolated, const float* a
 void gpu_umap_pruned(const Csr& g, const std::vector<char>& isolated, const float* anchor, const i64* sample, i64 m,
                      const UmapParams& p, int E, float* out) {
     DeviceScope ds(p);
-    umap_dev(upload(g), isolated, anchor, sample, m, p, E, out);
+    DevCsr d = upload(g);
+    umap_dev(d, isolated, anchor, sample, m, p, E, out);
 }
 
 void gpu_umap_knn(i64 n, int k, const void* knn_idx, bool idx32, const float* knn_dist, bool fix_self, const float* anchor,

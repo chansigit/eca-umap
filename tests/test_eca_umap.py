@@ -480,12 +480,14 @@ def test_cuda_coarsening_in_chunks_and_walk_batches_matches_the_cpu(monkeypatch)
 
 
 @cuda
-def test_cuda_layout_in_chunks_is_the_same(monkeypatch):
+def test_cuda_layout_in_chunks_or_parked_is_the_same(monkeypatch):
     X, _ = blobs(5000)
     idx, dist = knn(X, 15)
     Y = eca_umap.umap(X, knn_indices=idx, knn_dists=dist, n_epochs=100, device="cuda")
     monkeypatch.setenv("ECA_UMAP_CUDA_CHUNK", "1000")
     monkeypatch.setenv("ECA_UMAP_CUDA_WALKS", "2")
+    assert np.array_equal(Y, eca_umap.umap(X, knn_indices=idx, knn_dists=dist, n_epochs=100, device="cuda"))
+    monkeypatch.setenv("ECA_UMAP_CUDA_PARK", "1")  # the top graph on the host during the coarse levels
     assert np.array_equal(Y, eca_umap.umap(X, knn_indices=idx, knn_dists=dist, n_epochs=100, device="cuda"))
 
 

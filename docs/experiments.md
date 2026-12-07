@@ -2282,6 +2282,20 @@ summed weights' chunks take up to 4 GB whatever n is. At level 2's coarsening th
 double), the chunk buffers and level 2's sums: about 8 GB that grow with n, so ~80 GB at 1e8, an 80 GB card's
 whole memory. Step 5 starts from these numbers and the H100 job's at 1e8.
 
+- **Step 5, a level's graph on the host** (s6): when a level's graph takes more than an eighth of the device, it goes
+  to the host as soon as its coarsening stops reading it (at the top after the summed weights, which read its
+  weights; below the top before them, since they read the level above's sums) and comes back for its expansion; the
+  parts' graph is freed after their layout. Estimated from m23 x 10 at 1e8: level 1's merge of the sums' chunks
+  ~72 -> ~53 GB, level 2's coarsening ~80 -> ~60 GB (measured at 1e8 by the H100 job). `ECA_UMAP_CUDA_PARK=1 / 0`
+  forces every level / none. On the dev A30 slice (MIG 1g.6gb, jobs 55020754 and 55020938) the oracle's 25 runs
+  (chunked included) and the 20 with every level parked are 0.1.3's hashes; tests 47 passed, 7 skipped (one GPU);
+  kidney_x4 parked: level 2's coarsening 1.40 -> 0.95 GB, level 3 0.92 -> 0.42 GB, level 1 the same 2.05 GB (its
+  peak is the chunk phase, the graph still read), 1200 epochs 25.42 -> 25.66 s.
+- **48 GB cards and 1e8: not done.** The final layout alone holds the graph and its per-entry state: 4.60 GB on m23,
+  ~46 GB at 1e8, an L40S's whole memory; fitting it would mean a layout whose first GPU holds only its rows'
+  entries, and the coarsening's sums streamed to the host. 48 GB cards take about 6-7e7 nodes; V100 32 GB about
+  4e7.
+
 ## Open
 
 - **Epochs by convergence per run: not done** (owner 2026-12-06). There is no criterion a run can check as it goes
