@@ -2372,6 +2372,19 @@ whole memory. Step 5 starts from these numbers and the H100 job's at 1e8.
   (a node's 14 nearest in 2D include copies of itself and of its neighbours' copies, which this misses), span
   15.1 / 7.4 (23 times the nodes in about a quarter of the area at the same forces), far 0 / 0. The clusters are as
   pure; nothing is lost at 1e7 beyond what the copies make unmeasurable.
+- **Tahoe-100M, its own kNN table, one H100** (job 55205911, 2026-12-08, s8; owner: one card is enough, the GPU
+  counts were measured on the lift; the 4 x H100 and 4 x V100 jobs were cancelled, Volta is not measured for 0.1.4).
+  The table: eca-neighbors 0.0.3's approximate search on 24 EPYC 8224P cores (recall 0.95, k 15; 0.0.4 on a GPU
+  gives the same table) of the 95,624,334 cells x 50 PCs (`big/tahoe_knn.py`, job 55048204). 2.42e9 graph entries; 178 s from the kNN table (wall 180.5 s): graph and
+  pruning 2.8 s, initialization 29.8 s, the layout's 1200 epochs 144.5 s. Device peak 52.4 GB (level 1's
+  coarsening; graph 38.1, pruning 41.1, level 2 42.2, the layout 46.2). Against the lift m228 on one H100 (211 s,
+  initialization 61.6 s): the real atlas's levels shrink as expected, level 3 has 5.98M parts with 552M edges (the
+  lift: 1.56M parts with 1.43e9), so the initialization takes half as long; the epochs the same. Layout sha
+  3289f2c9...; all coordinates finite, none far (`far` 0), span 5.4. Quality without labels (`big/qtahoe.py`,
+  `qtahoe2.py`, 100,000 sampled cells): a cell's kNN-table neighbours lie at a median 0.039 from it in 2D, random
+  cells at 2.81 (73x); 0.08 % of them among its 14 nearest in 2D, 0.5 % among 100, 3.7 % among 1000 (among
+  95.6M cells; kidney's 14-in-14 is 2.2 % at 439k). The log-density picture (`big/q/tahoe.png`) shows about 50
+  separate lobes, as many as Tahoe's cell lines.
 
 ## Open
 

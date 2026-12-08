@@ -17,7 +17,7 @@ from . import _core
 try:  # the distribution's version: the image wheel's carries its commit (0.1.3+g<commit>)
     __version__ = metadata.version("eca-umap")
 except metadata.PackageNotFoundError:  # an in-place build
-    __version__ = "0.1.3"
+    __version__ = "0.1.4"
 __all__ = ["umap", "fuzzy_graph", "find_ab_params", "kernel_name", "gpu_info", "gpu_count"]
 
 ANCHOR_SAMPLE = 16384

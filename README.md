@@ -179,6 +179,10 @@ inputs are PanSci kidney's kNN table copied 23 and 228 times with the copies wir
 At 1e8 cells the initialization, on the first GPU, took about 60 s whatever the number of GPUs, the layout after it
 146 / 83 / 54 s.
 
+A real atlas of that size: Tahoe-100M (95,624,334 cells, its kNN table from eca-neighbors' approximate search,
+2.4e9 graph entries) took 178 s on one H100 80GB (initialization 30 s, layout 145 s), 52 GB of device memory at the
+most.
+
 ## Quality
 
 - **At umap-learn's settings** (`init_scale=1, n_epochs=200`), against umap-learn 0.6 over 10 seeds each on five
