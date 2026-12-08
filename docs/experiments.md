@@ -2348,6 +2348,23 @@ whole memory. Step 5 starts from these numbers and the H100 job's at 1e8.
   sort of its rows. About 8-10 ms of passes and copies against 14.6: ~5 s of the 122 s at 1e8 x 4 (4-5 %), a sort
   with two orders to keep equal to the single GPU's, and slower than now over PCIe (the L40S node's 22 GB/s moves the
   same bytes in ~27 ms). The initialization is the larger share at 4 GPUs (52 % of the m228 wall, on one GPU).
+- **s8 on 4 x L40S** (job 55034015, 2026-12-08, sh04-01n12, PCIe, the GPUs on two sockets: `SYS` between every
+  pair): the 20 oracle hashes 0.1.3's on 1, 2 and 4 GPUs (60 of 60); tests 53 passed, 1 skipped; m23 the same layout
+  on every count and both exchanges (558fee49...). Top level, 1200 epochs, ms per epoch (slowest GPU), wall s:
+
+  | exchange | GPUs | pull | sort | move | send | epoch | layout | wall |
+  |---|---|---|---|---|---|---|---|---|
+  | - | 1 | - | 2.96 | 28.83 | - | 31.80 | 38.15 s | 40.55 |
+  | peer (default) | 2 | - | 3.0 | 14.5 | 2.0 | 19.50 | 23.45 s | 25.69 |
+  | | 4 | - | 2.9-3.0 | 7.3 | 3.1-5.8 | 16.13 | 19.44 s | 21.64 |
+  | through the host (`ECA_UMAP_CUDA_STAGE=1`) | 2 | 1.6 | 3.0 | 14.5 | 1.5 | 20.70 | | 27.47 |
+  | | 4 | 2.4 | 3.0 | 7.3 | 1.2-1.8 | 14.54 | 17.59 s | 20.00 |
+
+  s7 on the same node took 40.53 / 48.73 / 62.04 s: the GPUs now run side by side over PCIe too (1.87x on 4, the
+  layout's epochs 1.96x). On 4 GPUs the peer copies of GPUs 2 and 3 (5.8 ms, across the sockets) set the epoch; going
+  through pinned host memory is 1.6 ms an epoch faster there (20.00 against 21.64 s, 8 %) and 1.2 ms slower on 2.
+  The default stays the peer copies: one node type, 8 % at 4 GPUs; a rule (through the host from 4 GPUs without
+  NVLink) would need the V100 (NVLink) and other PCIe nodes measured first.
 - **Quality at 1e7** (plan: the lift against kidney itself; `big/q1e7.py`, dev A30 slice, job 55033204): kidney's
   layout by s7 (4.1 s) and m23's by s4 on the L40S (s7's the same hash), metrics on 100,000 sampled nodes
   each. purity 0.902 / 0.897 (kidney / m23), centroid rho 0.380 / 0.492, knn 0.0224 / 0.0010 (m23: exact node; the
