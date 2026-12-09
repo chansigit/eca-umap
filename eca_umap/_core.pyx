@@ -72,6 +72,11 @@ cdef extern from "eca_umap.hpp" namespace "eu" nogil:
 
     Csr fuzzy_graph(int64_t n, int k, const int64_t* knn_idx, const float* knn_dist, cbool fix_self,
                     int threads) except +
+    Csr fuzzy_graph(int64_t n, int k, const int32_t* knn_idx, const float* knn_dist, cbool fix_self,
+                    int threads) except +
+    void ab_params(double spread, double min_dist, double* a, double* b) except +
+    vector[int64_t] anchor_sample(int64_t n, uint64_t seed, int64_t m_max) except +
+    void anchor_of(const float* rows, int64_t m, int d, int threads, float* out) except +
     Csr gpu_fuzzy_graph(int64_t n, int k, const void* knn_idx, cbool idx32, const float* knn_dist,
                         cbool fix_self) except +
     void umap(int64_t n, const int64_t* ptr, const int32_t* idx, const float* w, const float* anchor,
@@ -140,16 +145,41 @@ def fuzzy_graph_csr(const index_t[:, ::1] knn_idx, const float[:, ::1] knn_dist,
     cdef int k = knn_idx.shape[1]
     if knn_dist.shape[0] != n or knn_dist.shape[1] != k:
         raise ValueError("knn_idx and knn_dist differ in shape")
-    if index_t is int32_t:
-        if device != 1:
-            raise TypeError("int32 knn_idx only on the CUDA device")
     cdef Csr g
     with nogil:
         if device == 1:
             g = gpu_fuzzy_graph(n, k, <const void*>&knn_idx[0, 0], index_t is int32_t, &knn_dist[0, 0], fix_self)
+        elif index_t is int32_t:
+            g = fuzzy_graph(n, k, <const int32_t*>&knn_idx[0, 0], &knn_dist[0, 0], fix_self, threads)
         else:
             g = fuzzy_graph(n, k, <const int64_t*>&knn_idx[0, 0], &knn_dist[0, 0], fix_self, threads)
     return csr_arrays(g)
+
+
+def find_ab(double spread, double min_dist):
+    cdef double a, b
+    ab_params(spread, min_dist, &a, &b)
+    return a, b
+
+
+def sample_rows(int64_t n, uint64_t seed, int64_t m_max):
+    """the rows of umap()'s anchor (sorted), or None for all n"""
+    cdef vector[int64_t] s = anchor_sample(n, seed, m_max)
+    if s.size() == 0:
+        return None
+    return np.asarray(<int64_t[:s.size()]>s.data()).copy()
+
+
+def pca_anchor(const float[:, ::1] rows, int threads):
+    cdef int64_t m = rows.shape[0]
+    cdef int d = rows.shape[1]
+    if m < 1 or d < 2:
+        raise ValueError("the anchor needs at least one row of two columns")
+    out = np.empty((m, 2), dtype=np.float32)
+    cdef float[:, ::1] o = out
+    with nogil:
+        anchor_of(&rows[0, 0], m, d, threads, &o[0, 0])
+    return out
 
 
 def layout(const int64_t[::1] ptr, const int32_t[::1] idx, const float[::1] w, const float[:, ::1] anchor,

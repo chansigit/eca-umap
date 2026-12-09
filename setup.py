@@ -36,6 +36,11 @@ CUDA_ARCHS = os.environ.get("ECA_UMAP_CUDA_ARCHS", "70,75,80,86,89,90").split(",
 
 
 class BuildExt(build_ext):
+    def run(self):
+        super().run()
+        if self.inplace:  # setuptools builds into build_lib and copies back only the extension modules
+            self.copy_file(os.path.join(self.build_lib, "eca_umap", "libeca_umap.so"), "eca_umap")
+
     def build_extension(self, ext):
         tmp = os.path.join(self.build_temp, "kernels")
         os.makedirs(tmp, exist_ok=True)
@@ -61,14 +66,23 @@ class BuildExt(build_ext):
             objects.append(obj)
         ext.extra_objects = objects
         super().build_extension(ext)
+        # libeca_umap.so (eca_umap/eca_umap.h, src/capi.cpp): the C interface, from the same objects as the module
+        cpp = [s for s in ext.sources if s.startswith("src/")]
+        own = self.compiler.object_filenames(cpp, output_dir=self.build_temp)
+        version = self.distribution.get_version()
+        own += self.compiler.compile(["src/capi.cpp"], output_dir=self.build_temp, include_dirs=["src"],
+                                     macros=[("ECA_UMAP_VERSION", f'"{version}"')], extra_postargs=BASE)
+        self.compiler.link_shared_object(
+            own + objects, "libeca_umap.so", output_dir=os.path.dirname(self.get_ext_fullpath(ext.name)),
+            extra_postargs=ext.extra_link_args + ["-Wl,-soname,libeca_umap.so"], target_lang="c++")
 
 
 ext = Extension(
     "eca_umap._core",
     sources=["eca_umap/_core.pyx", "src/graph.cpp", "src/init.cpp", "src/layout.cpp", "src/api.cpp",
-             "src/dispatch.cpp"] + ([] if CUDA else ["src/cuda/stub.cpp"]),
+             "src/dispatch.cpp", "src/prep.cpp"] + ([] if CUDA else ["src/cuda/stub.cpp"]),
     include_dirs=["src"],
-    depends=["src/eca_umap.hpp", "src/kernel.cpp", "src/cuda/layout.cu", "src/cuda/graph.cu", "src/cuda/common.cuh", "src/cuda/all.cu"],
+    depends=["src/eca_umap.hpp", "eca_umap/eca_umap.h", "src/capi.cpp", "src/kernel.cpp", "src/cuda/layout.cu", "src/cuda/graph.cu", "src/cuda/common.cuh", "src/cuda/all.cu"],
     language="c++",
     extra_compile_args=BASE,
     extra_link_args=["-fopenmp"] + ([f"-L{CUDA}/lib64", "-lcudart_static", "-ldl", "-lrt", "-lpthread"] if CUDA else []),

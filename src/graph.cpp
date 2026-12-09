@@ -15,7 +15,8 @@
 
 namespace eu {
 
-Csr fuzzy_graph(i64 n, int k, const i64* ki, const float* kd, bool fix_self, int threads) {
+template <class I>
+static Csr fuzzy_graph_t(i64 n, int k, const I* ki, const float* kd, bool fix_self, int threads) {
     if (k < 1) throw std::invalid_argument("eca-umap: the kNN table needs at least one column");
     if (threads < 1) throw std::invalid_argument("eca-umap: threads must be at least 1");
     const int K = k + (fix_self ? 1 : 0);  // columns, self first when fixed
@@ -178,6 +179,13 @@ Csr fuzzy_graph(i64 n, int k, const i64* ki, const float* kd, bool fix_self, int
         }
     }
     return g;
+}
+
+Csr fuzzy_graph(i64 n, int k, const i64* ki, const float* kd, bool fix_self, int threads) {
+    return fuzzy_graph_t(n, k, ki, kd, fix_self, threads);
+}
+Csr fuzzy_graph(i64 n, int k, const i32* ki, const float* kd, bool fix_self, int threads) {
+    return fuzzy_graph_t(n, k, ki, kd, fix_self, threads);
 }
 
 }  // namespace eu

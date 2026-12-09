@@ -205,6 +205,13 @@ void procrustes(const float* anchor, const float* xy, i64 m, float rot[4]);
 // ---------------------------------------------------------------- fuzzy graph
 // From a kNN table (n x k). fix_self: the table has no self column; each row gets itself first (distance 0).
 Csr fuzzy_graph(i64 n, int k, const i64* knn_idx, const float* knn_dist, bool fix_self, int threads);
+Csr fuzzy_graph(i64 n, int k, const i32* knn_idx, const float* knn_dist, bool fix_self, int threads);
+// a, b of the output kernel 1 / (1 + a d^(2b)) for spread and min_dist (src/prep.cpp)
+void ab_params(double spread, double min_dist, double* a, double* b);
+// umap()'s anchor: the rows drawn (sorted; empty = all n) and their PCA coordinates in [0, 10] (m x 2)
+std::vector<i64> anchor_sample(i64 n, u64 seed, i64 m_max);
+void anchor_of(const float* rows, i64 m, int d, int threads, float* out);
+constexpr i64 ANCHOR_SAMPLE = 16384;
 // The same on the GPU (src/cuda/graph.cu).
 // knn_idx: int32 (idx32) or int64; checked on the device (indices in [-1, n), distances finite, >= 0)
 Csr gpu_fuzzy_graph(i64 n, int k, const void* knn_idx, bool idx32, const float* knn_dist, bool fix_self);

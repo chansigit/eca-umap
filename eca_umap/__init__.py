@@ -17,7 +17,7 @@ from . import _core
 try:  # the distribution's version: the image wheel's carries its commit (0.1.3+g<commit>)
     __version__ = metadata.version("eca-umap")
 except metadata.PackageNotFoundError:  # an in-place build
-    __version__ = "0.1.4"
+    __version__ = "0.1.5"
 __all__ = ["umap", "fuzzy_graph", "find_ab_params", "kernel_name", "gpu_info", "gpu_count"]
 
 ANCHOR_SAMPLE = 16384
@@ -86,18 +86,9 @@ def _devices(devices, device):
 
 @lru_cache(maxsize=None)
 def find_ab_params(spread=1.0, min_dist=0.1):
-    """a, b of the output kernel 1 / (1 + a d^(2b)), fitted as umap-learn does."""
-    from scipy.optimize import curve_fit
-
-    def curve(x, a, b):
-        return 1.0 / (1.0 + a * x ** (2 * b))
-
-    xv = np.linspace(0, spread * 3, 300)
-    yv = np.zeros(xv.shape)
-    yv[xv < min_dist] = 1.0
-    yv[xv >= min_dist] = np.exp(-(xv[xv >= min_dist] - min_dist) / spread)
-    params, _ = curve_fit(curve, xv, yv)
-    return float(params[0]), float(params[1])
+    """a, b of the output kernel 1 / (1 + a d^(2b)), fitted as umap-learn does (least squares on its target curve;
+    the fit is eca-umap's own since 0.1.5, the C interface's)."""
+    return _core.find_ab(float(spread), float(min_dist))
 
 
 def fuzzy_graph(knn_indices, knn_dists, *, fix_self_nn=False, num_threads=1, device="cpu"):
@@ -121,13 +112,13 @@ def fuzzy_graph(knn_indices, knn_dists, *, fix_self_nn=False, num_threads=1, dev
 
 
 def _knn_table(knn_indices, knn_dists, device="cpu"):
-    """The kNN table as contiguous int64 / float32 arrays, checked as fuzzy_graph's docstring says. For the CUDA
-    device int32 indices stay int32 and the values are checked there (no widening copy, no scans of the table)."""
+    """The kNN table as contiguous int32 or int64 (other integers widened) / float32 arrays, checked as fuzzy_graph's
+    docstring says; for the CUDA device the values are checked there (no scans of the table)."""
     knn_indices = np.asarray(knn_indices)
     if not np.issubdtype(knn_indices.dtype, np.integer):
         raise TypeError("knn_indices must be an integer array")
     cuda = device == "cuda"
-    keep = cuda and (knn_indices.dtype == np.int32 or knn_indices.dtype == np.int64)
+    keep = knn_indices.dtype == np.int32 or knn_indices.dtype == np.int64
     knn_indices = np.ascontiguousarray(knn_indices, dtype=knn_indices.dtype if keep else np.int64)
     knn_dists = np.ascontiguousarray(knn_dists, dtype=np.float32)
     if knn_indices.ndim != 2 or knn_indices.shape != knn_dists.shape:
@@ -149,40 +140,19 @@ def _knn_table(knn_indices, knn_dists, device="cpu"):
     return knn_indices, knn_dists
 
 
-def _anchor(data, seed):
-    """PCA coordinates of up to 16,384 sampled rows, scaled into [0, 10] with one factor for both axes, so they keep
-    the PCA's shape (umap-learn scales each axis by itself): they orient the layout and place the coarsest level.
-
-    Exact PCA of the sample (umap-learn uses a randomized SVD); the sign of each axis puts its largest loading
-    positive, as scikit-learn's PCA does. `data` must be finite (checked by the caller).
+def _anchor(data, seed, threads=1):
+    """PCA coordinates of up to 16,384 sampled rows (as float32), scaled into [0, 10] with one factor for both axes,
+    so they keep the PCA's shape (umap-learn scales each axis by itself): they orient the layout and place the
+    coarsest level. Exact PCA of the sample (umap-learn uses a randomized SVD); the sign of each axis puts its largest
+    loading positive, as scikit-learn's PCA does. Since 0.1.5 the sampling and the PCA are eca-umap's own (src/prep.cpp,
+    the C interface's). `data` must be finite (checked by the caller).
     """
-    n = data.shape[0]
-    if n > ANCHOR_SAMPLE:
-        sample = np.sort(
-            np.random.default_rng(seed).choice(n, size=ANCHOR_SAMPLE, replace=False)
-        ).astype(np.int64)
-        x = np.asarray(data[sample], dtype=np.float64)
-    else:
-        sample = None
-        x = np.asarray(data, dtype=np.float64)
-    x = x - x.mean(axis=0)
-    # coordinates of extreme magnitude are brought near 1 by a power of 2 (exact): the projection below is cast to
-    # float32, where 1e40 is infinite and 1e-40 denormal. Other data are not touched, so their anchors stay the same.
-    m = float(np.abs(x).max()) if x.size else 0.0
-    if m > 1e30 or 0.0 < m < 1e-30:
-        x = x * 2.0 ** -np.ceil(np.log2(m))
-    _, v = np.linalg.eigh(x.T @ x)
-    v = v[:, ::-1][:, :2]
-    signs = np.sign(v[np.argmax(np.abs(v), axis=0), [0, 1]])
-    signs[signs == 0] = 1.0
-    a = (x @ (v * signs)).astype(np.float32)
-    a -= a.min(axis=0)
-    span = float(a.max())
-    if span > 0.0:
-        a *= np.float32(10.0 / span)
-    if not np.isfinite(a).all():
-        raise ValueError("the PCA of data is not finite")
-    return np.ascontiguousarray(a), sample
+    sample = _core.sample_rows(data.shape[0], int(seed) & 0xFFFFFFFFFFFFFFFF, ANCHOR_SAMPLE)
+    rows = np.asarray(data if sample is None else data[sample])
+    m = float(np.abs(rows).max()) if rows.size else 0.0
+    if m > 1e30 or 0.0 < m < 1e-30:  # beyond float32's range: brought near 1 by a power of 2, which the PCA's
+        rows = rows * 2.0 ** -np.ceil(np.log2(m))  # result does not see (it scales the same way)
+    return _core.pca_anchor(np.ascontiguousarray(rows, dtype=np.float32), threads), sample
 
 
 def umap(
@@ -300,7 +270,7 @@ def umap(
     if n == 0:
         return np.empty((0, 2), dtype=np.float32)
     a, b = find_ab_params(spread, min_dist)
-    anchor, sample = _anchor(data, seed)
+    anchor, sample = _anchor(data, seed, num_threads)
     return _core.layout(
         np.ascontiguousarray(graph.indptr, dtype=np.int64),
         np.ascontiguousarray(graph.indices, dtype=np.int32),

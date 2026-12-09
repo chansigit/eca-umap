@@ -178,7 +178,6 @@ def test_a_signal_handler_ends_the_layout():
 
     X, _ = blobs(3000)
     G = graph_of(X)
-    eca_umap.find_ab_params(1.0, 0.1)  # its first call imports scipy.optimize: the alarm must land in the layout
     T = len(cpus) if cpus and len(cpus) >= 2 else 2
     old = signal.signal(signal.SIGALRM, stop)
     try:
@@ -384,7 +383,7 @@ def test_nan_in_an_unsampled_row(monkeypatch):
     monkeypatch.setattr(eca_umap, "ANCHOR_SAMPLE", 100)
     X, _ = blobs(300)
     G = graph_of(X)
-    sample = np.random.default_rng(0).choice(300, size=100, replace=False)
+    sample = _core.sample_rows(300, 0, 100)
     X[np.setdiff1d(np.arange(300), sample)[0], 3] = np.nan
     with pytest.raises(ValueError, match="data must be finite"):
         eca_umap.umap(X, graph=G)
