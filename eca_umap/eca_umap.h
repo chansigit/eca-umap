@@ -3,7 +3,8 @@
  *
  * Every function is pure and reentrant: inputs are only read, outputs are caller-allocated. Results do not depend
  * on the number of threads. The epoch kernel is chosen for the CPU at run time (ECA_UMAP_ARCH=sse2|avx2|znver2|
- * avx512|znver4 forces one; the five give the same bits). When threads equals the number of CPUs the calling thread
+ * avx512|znver4 forces one; the four built for AVX2 and later give the same bits, the
+ * baseline sse2 one, chosen only on CPUs without AVX2, other bits). When threads equals the number of CPUs the calling thread
  * may run on, eca_umap_layout pins one thread per CPU for the call and gives the CPU set back before it returns.
  * The functions check scalar arguments only; the caller checks the arrays as each function says.
  */

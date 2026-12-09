@@ -136,7 +136,7 @@ for bit, from the same code:
 
 Plus `eca_umap_abi`, `eca_umap_version` and `eca_umap_init` (NULL when the library can run). The functions check
 their scalar arguments; the caller checks the arrays (the header says what). The results do not depend on the
-number of threads.
+number of threads, nor on the CPU among those with AVX2 (the baseline kernel, for older CPUs, gives other bits).
 
 ## Speed
 
@@ -235,7 +235,8 @@ python:3.12-trixie for ECA-RSI's compute image, its version marked with the comm
 - **0.1.5**: a C interface (above). The fit of a, b (umap-learn fits them with scipy) and the anchor's sample and
   PCA (with numpy) are eca-umap's own C++, shared by the package and the C interface, so the layouts differ from
   0.1.4's: a, b by about 4e-7, and above 16,384 cells the anchor's rows are drawn differently (up to 16,384 cells
-  the anchor is the same). The rest of the layout is unchanged, bit for bit. `fuzzy_graph` takes int32 kNN tables
+  the anchor is the same). The rest of the layout is unchanged, bit for bit; the layouts' quality is that of
+  0.1.4 (10 seeds on five data sets, docs/experiments.md). `fuzzy_graph` takes int32 kNN tables
   on the CPU too, without widening them.
 - **0.1.4**: GPU inputs of any number of graph entries (up to 2^31 - 1 cells), 1e8 cells on one 80 GB card
   (less device memory throughout, large levels of the initialization waiting in host memory, the

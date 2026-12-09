@@ -2386,6 +2386,56 @@ whole memory. Step 5 starts from these numbers and the H100 job's at 1e8.
   95.6M cells; kidney's 14-in-14 is 2.2 % at 439k). The log-density picture (`big/q/tahoe.png`) shows about 50
   separate lobes, as many as Tahoe's cell lines.
 
+## 0.1.5: a C interface (2026-12-08)
+
+eca-olap (the G front, session `eca-olap-fc`) calls eca-umap from Rust through a C interface: `libeca_umap.so` and
+`eca_umap/eca_umap.h` in the wheel, `eca_umap_fuzzy_graph` and `eca_umap_layout` (contract in the board's
+`fronts/G.txt`). The layout needs a, b (umap-learn: scipy's `curve_fit`) and the anchor (16,384 rows drawn by numpy,
+their PCA by numpy's `eigh`), which 0.1.4 computed in Python. Owner 2026-12-08 (G-1, choice 甲): move both into C++
+and have the package call the same code, so the C interface gives the package's bits; the layouts then differ from
+0.1.4's.
+
+- **What changed in the layout, measured.** With 0.1.5's a, b, anchor and sample handed to 0.1.4's `_core.layout`,
+  0.1.4 gives 0.1.5's layout bit for bit (`runs/eca-umap-capi-20261208/samecore.py`, lung_zoom, pbmc_cross, lymph,
+  4 threads): nothing else moved. a, b at min_dist 0.5: (0.583029805, 1.334167383) against scipy's (0.583030020,
+  1.334166993), about 4e-7 apart (`curve_fit` stops at its tolerance; the Levenberg-Marquardt here runs until a step
+  no longer changes a or b, with the exact Jacobian). Six (spread, min_dist) pairs within 1e-5 of scipy
+  (`tests/test_capi.py`). The anchor: up to 16,384 rows it is 0.1.4's bit for bit (pbmc3k, float32 data: the
+  projection's last-bit differences vanish in the cast to float32); above, the rows are drawn by Floyd's algorithm
+  on splitmix64 instead of numpy's generator, so they are other rows.
+- **The eigenvectors.** First cyclic Jacobi (rejected): 16,384 rows, one thread, d = 50 0.06 s, d = 100 0.28 s,
+  d = 300 5.7 s, d = 1000 328 s (numpy's `eigh` with BLAS: under a second); the rotations walk A by columns.
+  Kept: Householder reduction to tridiagonal form, the two largest eigenvalues by bisection on Sturm counts, their
+  vectors by inverse iteration (Gaussian elimination with partial pivoting, 4 steps, the second kept orthogonal to
+  the first), back through the reflectors; the covariance from the data by columns with four running sums. One /
+  four threads: d = 50 0.014 / 0.014 s, d = 300 0.29 / 0.15 s, d = 1000 4.1 / 1.5 s. Within 1.1e-6 of numpy's
+  `eigh` on the anchor's [0, 10] scale at d = 2, 3, 30, 300. Every value is computed by one thread in a fixed
+  order, compiled for the baseline without FMA contraction: the same bits for any number of threads.
+- **One bug on the way**: the second vector was first orthogonalised against the first after the first had been
+  taken back to A's basis (wrong vectors at d >= 3, up to 9 on the [0, 10] scale); now both stay in T's basis
+  until the end. The test compares with numpy's `eigh`.
+- **Python's own steps.** float64 data whose sampled rows lie beyond float32's range are first scaled by a power
+  of 2 (as the C++ scales the centred rows; neither changes the PCA's result), then cast to float32: the C interface
+  takes float32.
+- **The C interface against the package** (`tests/test_capi.py`, through ctypes): graphs from int32 tables, with
+  and without `fix_self_nn`, a missing neighbour, at 1, 3, 4 threads, equal to `fuzzy_graph` of the int64 table;
+  layouts of 3,000 rows (all rows anchor) and 20,000 rows (sampled anchor, 5 epochs) at 1 and 3 threads equal to
+  `umap()` at 2; the cap protocol (`-(needed)` below it, the count at it); argument errors.
+- **The five epoch kernels** (job 55222767, EPYC 8224P, each forced by `ECA_UMAP_ARCH`, `kern.py`): avx2, znver2,
+  avx512 and znver4 give the same layouts bit for bit (lymph 306d65c9..., pbmc_cross f295bfef..., lung_zoom
+  79b111f3..., at 1 and 4 threads); sse2, which has no FMA, gives others (6af2ca30..., 94b58e8a..., d32419d7...)
+  and takes 1.8 times as long. sse2 is chosen only on CPUs without AVX2. The suite passes with each kernel.
+- **Quality against 0.1.4** (job 55222771, 4 CPUs, `qcmp.py`, `bench/quality.py`'s metrics, min_dist 0.5,
+  seeds 0 to 9 each, the five data sets of the comparison with umap-learn): 24 of the 25 means of 0.1.5 (knn,
+  purity, rho, span, edge) fall inside 0.1.4's range over its 10 seeds; no cell far out in either (`far` 0). The
+  exception is pbmc_cross's rho, higher: 0.464 [0.388, 0.540] against 0.381 [0.342, 0.448] (Mann-Whitney p < 0.01).
+  The anchor's rows are a different random draw, and rho (the order of cluster-centre distances) is the noisiest
+  measure. The rest, Mann-Whitney p >= 0.05; lymph: knn 0.0480 [0.0473, 0.0484] against 0.0484 [0.0480, 0.0490]
+  (p 0.05), rho 0.402 against 0.367.
+- **Build.** `setup.py` links `libeca_umap.so` from the extension's own objects (graph, init, layout, api,
+  dispatch, prep, the five kernels, the CUDA object or its stub) plus `src/capi.cpp`; `-fvisibility=hidden` leaves
+  only the five `eca_umap_*` functions exported.
+
 ## Open
 
 - **Epochs by convergence per run: not done** (owner 2026-12-06). There is no criterion a run can check as it goes
