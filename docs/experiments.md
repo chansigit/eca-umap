@@ -2435,6 +2435,12 @@ and have the package call the same code, so the C interface gives the package's 
 - **Build.** `setup.py` links `libeca_umap.so` from the extension's own objects (graph, init, layout, api,
   dispatch, prep, the five kernels, the CUDA object or its stub) plus `src/capi.cpp`; `-fvisibility=hidden` leaves
   only the five `eca_umap_*` functions exported.
+- **Release check** (wheels of ef9c510, `wheels/build-015.sh` job 55224389; `rel015/job.sh` job 55230572 on an
+  RTX 2080 Ti). Suite on every wheel: 42 passed without a GPU, 56 with one (the CUDA tests); the manylinux2014 wheel
+  fails only `test_fuzzy_graph_matches_umap_learn` (glibc 2.17's `expf`, 1 ulp, as since 0.1.2). On the GPU too,
+  0.1.4's core given 0.1.5's anchor and a, b gives 0.1.5's layouts bit for bit, from a graph and from a kNN table
+  (lung_zoom, pbmc_cross, lymph). `libeca_umap.so` of the general wheels loads where glibc is 2.28 or newer (in the
+  compute image: ABI 1, version 0.1.5, init ok); the manylinux2014 one, with libstdc++ linked in, also on CentOS 7.
 
 ## Open
 
