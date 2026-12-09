@@ -59,44 +59,160 @@ void ab_params(double spread, double min_dist, double* a_out, double* b_out) {
     *b_out = b;
 }
 
-// eigenvectors of the symmetric d x d matrix A (row-major, destroyed) by cyclic Jacobi rotations: V's columns, the
-// eigenvalues on A's diagonal. ponytail: O(d^3) a sweep, about a second at d = 1000; the data are PCA coordinates.
-static void jacobi(std::vector<double>& A, int d, std::vector<double>& V) {
-    V.assign((size_t)d * d, 0.0);
-    for (int i = 0; i < d; ++i) V[(size_t)i * d + i] = 1.0;
-    for (int sweep = 0; sweep < 100; ++sweep) {
-        double off = 0, all = 0;
-        for (int p = 0; p < d; ++p)
-            for (int q = 0; q < d; ++q) {
-                const double v = A[(size_t)p * d + q] * A[(size_t)p * d + q];
-                all += v;
-                if (p != q) off += v;
+// x . y summed in a fixed order: four running sums (r mod 4), added as (s0 + s1) + (s2 + s3)
+static double dot(const double* x, const double* y, i64 m) {
+    double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    i64 r = 0;
+    for (; r + 4 <= m; r += 4) {
+        s0 += x[r] * y[r];
+        s1 += x[r + 1] * y[r + 1];
+        s2 += x[r + 2] * y[r + 2];
+        s3 += x[r + 3] * y[r + 3];
+    }
+    for (; r < m; ++r) s0 += x[r] * y[r];
+    return (s0 + s1) + (s2 + s3);
+}
+
+// The eigenvectors of the two largest eigenvalues of the symmetric d x d matrix A (row-major, destroyed), largest
+// first, into w (2 x d): Householder reduction to a tridiagonal T, its two largest eigenvalues by bisection (Sturm
+// counts), their eigenvectors of T by inverse iteration (the second kept orthogonal to the first), then back to A's
+// basis. O(d^3) in the reduction, rows split over threads, each value computed by one thread in a fixed order.
+static void top2(std::vector<double>& A, int d, int threads, double* w) {
+    auto at = [&](int r, int c) -> double& { return A[(size_t)r * d + c]; };
+    std::vector<double> a(d), e(d, 0.0), beta(d, 0.0), p(d);
+    for (int k = 0; k + 2 < d; ++k) {  // H_k = I - beta v v^T, v stored in row k from column k + 1
+        double* v = &at(k, k + 1);
+        const int L = d - k - 1;
+        double nx = 0;
+        for (int i = 0; i < L; ++i) nx += v[i] * v[i];
+        nx = std::sqrt(nx);
+        a[k] = at(k, k);
+        if (nx == 0) { e[k] = 0; continue; }
+        const double alpha = v[0] > 0 ? -nx : nx;
+        e[k] = alpha;
+        v[0] -= alpha;
+        double vv = 0;
+        for (int i = 0; i < L; ++i) vv += v[i] * v[i];
+        const double b = beta[k] = 2 / vv;
+        // B = A[k+1.., k+1..]: p = b B v, q = p - (b/2)(p.v) v, B -= v q^T + q v^T
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && L >= 256)
+        for (int i = 0; i < L; ++i) {
+            const double* row = &at(k + 1 + i, k + 1);
+            double s = 0;
+            for (int j = 0; j < L; ++j) s += row[j] * v[j];
+            p[i] = b * s;
+        }
+        double pv = 0;
+        for (int i = 0; i < L; ++i) pv += p[i] * v[i];
+        for (int i = 0; i < L; ++i) p[i] -= b / 2 * pv * v[i];
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && L >= 256)
+        for (int i = 0; i < L; ++i) {
+            double* row = &at(k + 1 + i, k + 1);
+            for (int j = 0; j < L; ++j) row[j] -= v[i] * p[j] + p[i] * v[j];
+        }
+    }
+    if (d >= 2) {
+        a[d - 2] = at(d - 2, d - 2);
+        e[d - 2] = at(d - 2, d - 1);
+    }
+    a[d - 1] = at(d - 1, d - 1);
+    // T: diagonal a, off-diagonal e[0..d-2]. Its eigenvalues lie in the Gershgorin bounds.
+    double lo = INFINITY, hi = -INFINITY, tn = 0;
+    for (int i = 0; i < d; ++i) {
+        const double r = (i > 0 ? std::fabs(e[i - 1]) : 0) + (i + 1 < d ? std::fabs(e[i]) : 0);
+        lo = std::min(lo, a[i] - r);
+        hi = std::max(hi, a[i] + r);
+        tn = std::max(tn, std::fabs(a[i]) + r);
+    }
+    const double tiny = tn * 1e-300 > 0 ? tn * 1e-300 : 1e-300;
+    auto below = [&](double x) {  // the number of eigenvalues of T below x
+        int c = 0;
+        double q = 1;
+        for (int i = 0; i < d; ++i) {
+            q = a[i] - x - (i > 0 ? e[i - 1] * e[i - 1] / q : 0.0);
+            if (q == 0) q = -tiny;
+            c += q < 0;
+        }
+        return c;
+    };
+    double lam[2];
+    for (int c = 0; c < 2; ++c) {  // the (d - 1 - c)-th of the ascending eigenvalues
+        double l = lo, h = hi;
+        for (;;) {
+            const double mid = l + (h - l) / 2;
+            if (mid <= l || mid >= h) break;
+            if (below(mid) <= d - 1 - c) l = mid;
+            else h = mid;
+        }
+        lam[c] = l + (h - l) / 2;
+    }
+    // inverse iteration: solve (T - lam I) z' = z by Gaussian elimination with partial pivoting (dgttrf/dgttrs)
+    std::vector<double> z((size_t)2 * d), u0(d), u1(d), u2(d), lm(d);
+    std::vector<char> sw(d);
+    for (int c = 0; c < 2; ++c) {
+        for (int i = 0; i < d; ++i) u0[i] = a[i] - lam[c];
+        for (int i = 0; i + 1 < d; ++i) { u1[i] = e[i]; u2[i] = 0; }
+        for (int i = 0; i + 1 < d; ++i) {  // eliminate the subdiagonal e[i] of row i + 1
+            double sub = e[i];
+            if (std::fabs(u0[i]) >= std::fabs(sub)) {
+                sw[i] = 0;
+                if (u0[i] == 0) u0[i] = tiny;
+                lm[i] = sub / u0[i];
+                u0[i + 1] -= lm[i] * u1[i];
+            } else {  // swap rows i and i + 1
+                sw[i] = 1;
+                const double f = u0[i] / sub;
+                u0[i] = sub;
+                const double t = u1[i];
+                u1[i] = u0[i + 1];
+                u0[i + 1] = t - f * u0[i + 1];
+                if (i + 2 < d) {
+                    u2[i] = u1[i + 1];
+                    u1[i + 1] = -f * u2[i];
+                }
+                lm[i] = f;
             }
-        if (off <= 1e-36 * all || off == 0) break;
-        for (int p = 0; p < d - 1; ++p)
-            for (int q = p + 1; q < d; ++q) {
-                const double apq = A[(size_t)p * d + q];
-                if (apq == 0) continue;
-                const double app = A[(size_t)p * d + p], aqq = A[(size_t)q * d + q];
-                const double theta = (aqq - app) / (2 * apq);
-                const double t = (theta >= 0 ? 1.0 : -1.0) / (std::fabs(theta) + std::sqrt(theta * theta + 1));
-                const double c = 1 / std::sqrt(t * t + 1), s = t * c;
-                for (int k = 0; k < d; ++k) {  // A = J^T A J: columns p, q, then rows p, q
-                    const double akp = A[(size_t)k * d + p], akq = A[(size_t)k * d + q];
-                    A[(size_t)k * d + p] = c * akp - s * akq;
-                    A[(size_t)k * d + q] = s * akp + c * akq;
-                }
-                for (int k = 0; k < d; ++k) {
-                    const double apk = A[(size_t)p * d + k], aqk = A[(size_t)q * d + k];
-                    A[(size_t)p * d + k] = c * apk - s * aqk;
-                    A[(size_t)q * d + k] = s * apk + c * aqk;
-                }
-                for (int k = 0; k < d; ++k) {
-                    const double vkp = V[(size_t)k * d + p], vkq = V[(size_t)k * d + q];
-                    V[(size_t)k * d + p] = c * vkp - s * vkq;
-                    V[(size_t)k * d + q] = s * vkp + c * vkq;
-                }
+        }
+        if (u0[d - 1] == 0) u0[d - 1] = tiny;
+        double* x = &z[(size_t)c * d];
+        u64 sd = 0x5EEDULL + c;
+        for (int i = 0; i < d; ++i) x[i] = unit01(mix64(sd += 0x9E3779B97F4A7C15ULL)) - 0.5;
+        for (int it = 0; it < 4; ++it) {
+            for (int i = 0; i + 1 < d; ++i) {  // L^-1 with the row swaps
+                if (sw[i]) std::swap(x[i], x[i + 1]);
+                x[i + 1] -= lm[i] * x[i];
             }
+            for (int i = d - 1; i >= 0; --i) {  // U^-1
+                double s = x[i];
+                if (i + 1 < d) s -= u1[i] * x[i + 1];
+                if (i + 2 < d) s -= u2[i] * x[i + 2];
+                x[i] = s / u0[i];
+            }
+            if (c == 1) {  // orthogonal to the first
+                double s = 0;
+                for (int i = 0; i < d; ++i) s += x[i] * z[i];
+                for (int i = 0; i < d; ++i) x[i] -= s * z[i];
+            }
+            double mx = 0;
+            for (int i = 0; i < d; ++i) mx = std::max(mx, std::fabs(x[i]));
+            if (!(mx > 0) || !std::isfinite(mx)) throw std::runtime_error("eca-umap: the PCA of data failed");
+            for (int i = 0; i < d; ++i) x[i] /= mx;  // scaled first: the squares below cannot overflow
+            double n2 = 0;
+            for (int i = 0; i < d; ++i) n2 += x[i] * x[i];
+            const double f = 1 / std::sqrt(n2);
+            for (int i = 0; i < d; ++i) x[i] *= f;
+        }
+        // back to A's basis: H_0 H_1 ... H_{d-3} x, in w (z keeps T's basis for the second vector's orthogonality)
+        x = &w[(size_t)c * d];
+        for (int i = 0; i < d; ++i) x[i] = z[(size_t)c * d + i];
+        for (int k = d - 3; k >= 0; --k) {
+            if (beta[k] == 0) continue;
+            const double* v = &at(k, k + 1);
+            double s = 0;
+            for (int i = 0; i < d - k - 1; ++i) s += v[i] * x[k + 1 + i];
+            s *= beta[k];
+            for (int i = 0; i < d - k - 1; ++i) x[k + 1 + i] -= s * v[i];
+        }
     }
 }
 
@@ -141,28 +257,19 @@ void anchor_of(const float* rows, i64 m, int d, int threads, float* out) {
         const double f = std::ldexp(1.0, -(int)std::ceil(std::log2(mx)));
         for (double& v : x) v *= f;
     }
-    std::vector<double> C((size_t)d * d), V;
+    std::vector<double> xt((size_t)d * m), C((size_t)d * d), w((size_t)2 * d);  // xt: x by columns
+    for (i64 r = 0; r < m; ++r)
+        for (int j = 0; j < d; ++j) xt[(size_t)j * m + r] = x[(size_t)r * d + j];
 #pragma omp parallel for schedule(dynamic, 1) num_threads(threads) if (threads > 1)
-    for (int p = 0; p < d; ++p)  // each entry summed over the rows in order, by one thread
-        for (int q = p; q < d; ++q) {
-            double s = 0;
-            for (i64 r = 0; r < m; ++r) s += x[(size_t)r * d + p] * x[(size_t)r * d + q];
-            C[(size_t)p * d + q] = C[(size_t)q * d + p] = s;
-        }
-    jacobi(C, d, V);
-    int ax[2] = {0, 0};  // the two largest eigenvalues (the first column on ties)
-    for (int k = 1; k < d; ++k)
-        if (C[(size_t)k * d + k] > C[(size_t)ax[0] * d + ax[0]]) ax[0] = k;
-    ax[1] = ax[0] == 0 ? 1 : 0;
-    for (int k = 0; k < d; ++k)
-        if (k != ax[0] && C[(size_t)k * d + k] > C[(size_t)ax[1] * d + ax[1]]) ax[1] = k;
-    std::vector<double> w((size_t)2 * d);
-    for (int c = 0; c < 2; ++c) {
+    for (int p = 0; p < d; ++p)  // each entry by one thread
+        for (int q = p; q < d; ++q) C[(size_t)p * d + q] = C[(size_t)q * d + p] = dot(&xt[(size_t)p * m], &xt[(size_t)q * m], m);
+    top2(C, d, threads, w.data());
+    for (int c = 0; c < 2; ++c) {  // the sign: the largest loading positive (the first on ties)
         int big = 0;
         for (int j = 1; j < d; ++j)
-            if (std::fabs(V[(size_t)j * d + ax[c]]) > std::fabs(V[(size_t)big * d + ax[c]])) big = j;
-        const double sg = V[(size_t)big * d + ax[c]] < 0 ? -1.0 : 1.0;
-        for (int j = 0; j < d; ++j) w[(size_t)c * d + j] = V[(size_t)j * d + ax[c]] * sg;
+            if (std::fabs(w[(size_t)c * d + j]) > std::fabs(w[(size_t)c * d + big])) big = j;
+        if (w[(size_t)c * d + big] < 0)
+            for (int j = 0; j < d; ++j) w[(size_t)c * d + j] = -w[(size_t)c * d + j];
     }
     float* anchor = out;
     for (i64 r = 0; r < m; ++r)

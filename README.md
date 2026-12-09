@@ -122,6 +122,22 @@ The rest is implementation:
   of the exact value (relative). Quality against umap-learn does not change (below).
 - No densMAP, no `transform`, no aligned or parametric UMAP, Euclidean only.
 
+## C interface (since 0.1.5)
+
+The wheels carry `eca_umap/libeca_umap.so` and its header `eca_umap/eca_umap.h` for callers outside Python (it
+needs no Python; libgomp is in the wheel's `eca_umap.libs/`). On the CPU it computes the same as the package, bit
+for bit, from the same code:
+
+- `eca_umap_fuzzy_graph`: a kNN table (int32 indices, float32 distances) to the symmetric fuzzy graph as canonical
+  CSR (int64 row pointers, int32 columns, float32 weights) in caller-allocated arrays; it returns the number of
+  entries, or minus the number needed when the arrays are too small (2·n·k entries are always enough);
+- `eca_umap_layout`: the coordinates (n x d float32) and a CSR graph to the n x 2 layout, with `umap()`'s
+  parameters; the fit of a, b and the anchor's PCA happen inside.
+
+Plus `eca_umap_abi`, `eca_umap_version` and `eca_umap_init` (NULL when the library can run). The functions check
+their scalar arguments; the caller checks the arrays (the header says what). The results do not depend on the
+number of threads.
+
 ## Speed
 
 Against every other UMAP we could run, on the same kNN table (15 neighbours), `min_dist` 0.5 and the same number of
@@ -216,6 +232,11 @@ python:3.12-trixie for ECA-RSI's compute image, its version marked with the comm
 
 ## Changes
 
+- **0.1.5**: a C interface (above). The fit of a, b (umap-learn fits them with scipy) and the anchor's sample and
+  PCA (with numpy) are eca-umap's own C++, shared by the package and the C interface, so the layouts differ from
+  0.1.4's: a, b by about 4e-7, and above 16,384 cells the anchor's rows are drawn differently (up to 16,384 cells
+  the anchor is the same). The rest of the layout is unchanged, bit for bit. `fuzzy_graph` takes int32 kNN tables
+  on the CPU too, without widening them.
 - **0.1.4**: GPU inputs of any number of graph entries (up to 2^31 - 1 cells), 1e8 cells on one 80 GB card
   (less device memory throughout, large levels of the initialization waiting in host memory, the
   coarsening's single-threaded steps made parallel); `devices=` splits a layout over several GPUs of one machine with
